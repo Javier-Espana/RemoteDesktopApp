@@ -97,6 +97,8 @@ pub enum SessionControlPayload {
     Ping { timestamp_ms: u64 },
     /// Pong response.
     Pong { timestamp_ms: u64 },
+    /// The host accepted the PIN but its user has not yet allowed screen sharing.
+    AwaitingApproval,
 }
 
 /// Display resolution.

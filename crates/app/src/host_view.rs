@@ -7,7 +7,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
 use screenextend_common::config::{AppConfig, SessionType};
-use screenextend_common::protocol::DEFAULT_SIGNALING_PORT;
+use screenextend_common::protocol::{SessionControlPayload, SignalingMessage, DEFAULT_SIGNALING_PORT};
 use screenextend_discovery::handshake::HandshakeServer;
 use screenextend_discovery::mdns::DiscoveryService;
 use screenextend_display::create_display_backend;
@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+
+/// Without an answer from the client for this long, held keys and buttons are
+/// released (GNOME starts repeating a held key after 500 ms).
+const STALL_RELEASE_MS: u64 = 500;
 
 pub struct HostView {
     container: gtk4::Box,
@@ -229,11 +233,29 @@ impl HostView {
         // virtual monitor, its PipeWire stream and input injection.
         let session = SessionType::detect();
         let mut portal: Option<PortalSession> = None;
+        // A client that arrives before the user allowed sharing is told to wait.
+        let mut early_client = None;
         let mut display = None;
         let (vx, vy, vw, vh);
         if session == SessionType::Wayland {
             set_status("Waiting for screen-sharing approval...");
-            let p = PortalSession::start(config.resolution.width, config.resolution.height).await?;
+            let start = PortalSession::start(config.resolution.width, config.resolution.height);
+            tokio::pin!(start);
+            let p = loop {
+                tokio::select! {
+                    r = &mut start => break r?,
+                    r = server.accept(), if early_client.is_none() => match r {
+                        Ok(mut c) => {
+                            info!("Client is waiting for screen-sharing approval");
+                            let wait = SignalingMessage::SessionControl(SessionControlPayload::AwaitingApproval);
+                            if c.send(&wait).await.is_ok() {
+                                early_client = Some(c);
+                            }
+                        }
+                        Err(e) => warn!("Client handshake failed: {:#}", e),
+                    },
+                }
+            };
             let (w, h) = p.size();
             (vx, vy, vw, vh) = (0, 0, w, h);
             portal = Some(p);
@@ -261,16 +283,21 @@ impl HostView {
 
         // Serve clients one after another until the user stops sharing.
         while running_flag.load(Ordering::SeqCst) {
-            let accepted = tokio::select! {
-                r = server.accept() => Some(r),
-                _ = tokio::time::sleep(tokio::time::Duration::from_millis(300)) => None,
-            };
-            let mut channel = match accepted {
-                None => continue,
-                Some(Ok(c)) => c,
-                Some(Err(e)) => {
-                    warn!("Client handshake failed: {:#}", e);
-                    continue;
+            let mut channel = match early_client.take() {
+                Some(c) => c,
+                None => {
+                    let accepted = tokio::select! {
+                        r = server.accept() => Some(r),
+                        _ = tokio::time::sleep(tokio::time::Duration::from_millis(300)) => None,
+                    };
+                    match accepted {
+                        None => continue,
+                        Some(Ok(c)) => c,
+                        Some(Err(e)) => {
+                            warn!("Client handshake failed: {:#}", e);
+                            continue;
+                        }
+                    }
                 }
             };
             set_status("Client connected! Streaming...");
@@ -291,6 +318,8 @@ impl HostView {
             let mut stats_tick = tokio::time::interval(tokio::time::Duration::from_millis(250));
             let session_start = std::time::Instant::now();
             let mut ping_sent: Option<u64> = None;
+            // Keys and buttons were let go because the connection froze.
+            let mut released_for_stall = false;
             let mut last_rtt: Option<f64> = None;
             let pipeline = match HostPipeline::new(
                 vx, vy, vw, vh,
@@ -355,6 +384,7 @@ impl HostView {
                                 let now = session_start.elapsed().as_millis() as u64;
                                 last_rtt = Some(now.saturating_sub(timestamp_ms).max(1) as f64);
                                 ping_sent = None;
+                                released_for_stall = false;
                             }
                             Ok(screenextend_common::protocol::SignalingMessage::SessionControl(
                                 screenextend_common::protocol::SessionControlPayload::Disconnect
@@ -373,6 +403,14 @@ impl HostView {
                         // RTT over the signaling socket: it shares the path with
                         // the video, so it rises as soon as queues build up.
                         let now = session_start.elapsed().as_millis() as u64;
+                        // With the connection frozen, a key's release can arrive
+                        // seconds late while the compositor repeats it: let go now.
+                        if let (Some(sent), Some(p)) = (ping_sent, portal.as_ref()) {
+                            if now - sent > STALL_RELEASE_MS && !released_for_stall {
+                                released_for_stall = true;
+                                p.release_all().await;
+                            }
+                        }
                         let rtt_ms = match ping_sent {
                             // Still unanswered: at least this late.
                             Some(sent) => Some((now - sent) as f64).filter(|r| *r > 150.0),
@@ -403,6 +441,9 @@ impl HostView {
             }
 
             let _ = pipeline.stop();
+            if let Some(p) = portal.as_ref() {
+                p.release_all().await;
+            }
             set_status("Broadcasting & Listening...");
         }
 

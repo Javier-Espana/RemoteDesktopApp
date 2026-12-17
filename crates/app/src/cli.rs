@@ -11,7 +11,8 @@
 //! ```
 //!
 //! Script actions (`;` separated): `move:x,y` (0..1), `click`, `rclick`,
-//! `down` / `up` (left button), `key:evdevcode`, `wait:ms`, `sweep`.
+//! `down` / `up` (left button), `key:evdevcode`, `keydown:code` / `keyup:code`,
+//! `wait:ms`, `sweep`.
 
 use crate::host_view::HostView;
 use crate::session::{run_client_session, Frame};
@@ -39,7 +40,7 @@ No command starts the graphical interface. Commands (headless):
   client <ip> <pin> [--duration SECS] [--script SCRIPT] [--save-frame FILE.ppm]
                                [--frames-dir DIR]  (dump a frame every 40 ms, named by ms)
                                connect, print frame stats, send scripted input
-Script actions, ';'-separated: move:x,y  click  rclick  down  up  key:CODE  wait:MS  sweep";
+Script actions, ';'-separated: move:x,y  click  rclick  down  up  key:CODE  keydown:CODE  keyup:CODE  wait:MS  sweep";
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -156,6 +157,10 @@ fn parse_script(script: &str) -> Vec<Step> {
                     let code: u32 = arg.parse().ok()?;
                     Step::Key(code)
                 }
+                "keydown" | "keyup" => Step::Ev(InputEvent::Key {
+                    keycode: arg.parse().ok()?,
+                    pressed: name == "keydown",
+                }),
                 "wait" => Step::Wait(arg.parse().ok()?),
                 "sweep" => Step::Sweep,
                 "" => return None,

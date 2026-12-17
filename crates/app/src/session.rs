@@ -58,7 +58,10 @@ pub async fn run_client_session(
     pipeline.start().context("Failed to start pipeline")?;
 
     // The tunnel must live as long as the session.
-    let (mut ice_rx, tunnel) = match negotiate_as_client(&mut channel, pipeline.webrtcbin()).await {
+    let (mut ice_rx, tunnel) = match negotiate_as_client(&mut channel, pipeline.webrtcbin(), || {
+        on_status("Waiting for the host to allow screen sharing...")
+    })
+    .await {
         Ok(rx) => rx,
         Err(e) => {
             let _ = pipeline.stop();

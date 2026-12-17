@@ -18,7 +18,7 @@ use ashpd::desktop::Session;
 use ashpd::desktop::PersistMode;
 use screenextend_common::protocol::{InputEvent, MouseButton};
 use std::os::fd::OwnedFd;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tracing::{info, trace, warn};
@@ -99,6 +99,8 @@ pub struct PortalSession {
     /// Read lazily: the monitor only exists once a client consumes the stream.
     layout: Mutex<Option<Layout>>,
     pointer: Mutex<PointerState>,
+    /// Keys and buttons currently held down on the host, as `held_id` gives them.
+    held: Mutex<HashSet<i64>>,
 }
 
 impl PortalSession {
@@ -176,6 +178,7 @@ impl PortalSession {
                 calibrated: false,
                 last_event: Instant::now(),
             }),
+            held: Mutex::default(),
         })
     }
 
@@ -271,13 +274,16 @@ impl PortalSession {
                 st.last_event = Instant::now();
             }
             InputEvent::MouseButton { button, pressed } => {
-                let code = match button {
+                let code: i32 = match button {
                     MouseButton::Left => 0x110,
                     MouseButton::Right => 0x111,
                     MouseButton::Middle => 0x112,
                     MouseButton::Back => 0x113,
                     MouseButton::Forward => 0x114,
                 };
+                if !self.track(held_id(true, code), *pressed) {
+                    return Ok(());
+                }
                 self.rd
                     .notify_pointer_button(s, code, key_state(*pressed), Default::default())
                     .await?
@@ -297,12 +303,51 @@ impl PortalSession {
                 }
             }
             InputEvent::Key { keycode, pressed } => {
+                if !self.track(held_id(false, *keycode as i32), *pressed) {
+                    return Ok(());
+                }
                 self.rd
                     .notify_keyboard_keycode(s, *keycode as i32, key_state(*pressed), Default::default())
                     .await?
             }
         }
         Ok(())
+    }
+
+    /// Record a press or release; false for the release of something not held
+    /// (already let go by [`Self::release_all`]), which must not be sent.
+    fn track(&self, id: i64, pressed: bool) -> bool {
+        let mut held = self.held.lock().unwrap();
+        if pressed {
+            held.insert(id);
+            true
+        } else {
+            held.remove(&id)
+        }
+    }
+
+    /// Let go of every key and button held down by the peer.
+    pub async fn release_all(&self) {
+        let held: Vec<i64> = self.held.lock().unwrap().drain().collect();
+        if held.is_empty() {
+            return;
+        }
+        info!("Releasing {} held key(s)/button(s)", held.len());
+        for id in held {
+            let (button, code) = (id >> 32 != 0, id as i32);
+            let r = if button {
+                self.rd
+                    .notify_pointer_button(&self.session, code, KeyState::Released, Default::default())
+                    .await
+            } else {
+                self.rd
+                    .notify_keyboard_keycode(&self.session, code, KeyState::Released, Default::default())
+                    .await
+            };
+            if let Err(e) = r {
+                warn!("Failed to release input {}: {}", id, e);
+            }
+        }
     }
 
     pub async fn close(&self) {
@@ -333,6 +378,24 @@ fn save_token(token: &str) {
         if let Err(e) = std::fs::write(&path, token) {
             warn!("Could not save portal restore token: {}", e);
         }
+    }
+}
+
+/// Keys and buttons share one set: buttons get bit 32.
+fn held_id(button: bool, code: i32) -> i64 {
+    ((button as i64) << 32) | code as u32 as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::held_id;
+
+    #[test]
+    fn held_ids_keep_keys_and_buttons_apart() {
+        let (key, button) = (held_id(false, 0x110), held_id(true, 0x110));
+        assert_ne!(key, button);
+        assert_eq!((key >> 32 != 0, key as i32), (false, 0x110));
+        assert_eq!((button >> 32 != 0, button as i32), (true, 0x110));
     }
 }
 

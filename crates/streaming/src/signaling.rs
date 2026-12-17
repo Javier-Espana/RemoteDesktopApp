@@ -83,9 +83,12 @@ pub async fn negotiate_as_host(
 }
 
 /// Run WebRTC signaling as the client (answerer). See [`negotiate_as_host`].
+///
+/// `on_waiting` runs if the host is still waiting for its user's permission.
 pub async fn negotiate_as_client(
     channel: &mut SignalingChannel,
     webrtcbin: &gstreamer::Element,
+    on_waiting: impl Fn(),
 ) -> Result<(LocalIce, Option<Tunnel>)> {
     info!("Starting WebRTC negotiation as client (answerer)");
     let ice_rx = watch_local_ice(webrtcbin);
@@ -101,6 +104,7 @@ pub async fn negotiate_as_client(
                 }
             }
             SignalingMessage::SdpOffer(payload) => break payload.sdp,
+            SignalingMessage::SessionControl(SessionControlPayload::AwaitingApproval) => on_waiting(),
             other => debug!("Ignoring message while waiting for offer: {:?}", other),
         }
     };
