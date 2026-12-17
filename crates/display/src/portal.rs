@@ -34,7 +34,7 @@ impl PortalSession {
     /// Ask the compositor for a virtual monitor and input control.
     ///
     /// GNOME shows a one-time confirmation dialog.
-    pub async fn start() -> Result<Self> {
+    pub async fn start(width: u32, height: u32) -> Result<Self> {
         let rd = RemoteDesktop::new().await.context("RemoteDesktop portal unavailable")?;
         let sc = Screencast::new().await.context("ScreenCast portal unavailable")?;
 
@@ -74,7 +74,10 @@ impl PortalSession {
             .first()
             .ok_or_else(|| anyhow!("Portal returned no stream"))?;
         let node_id = stream.pipe_wire_node_id();
-        let size = stream.size().unwrap_or((1920, 1080));
+        // The virtual monitor is created with the size negotiated by the capture
+        // pipeline (see HostPipeline), so that is the size input must map onto.
+        let reported = stream.size();
+        let size = (width as i32, height as i32);
 
         let pw_fd = sc
             .open_pipe_wire_remote(&session, Default::default())
@@ -82,8 +85,8 @@ impl PortalSession {
             .context("Failed to open PipeWire remote")?;
 
         info!(
-            "Portal session ready: node={} size={}x{} (virtual monitor)",
-            node_id, size.0, size.1
+            "Portal session ready: node={} size={}x{} (portal reported {:?})",
+            node_id, size.0, size.1, reported
         );
 
         Ok(Self { rd, session, _pw_fd: pw_fd, node_id, stream_id: node_id, size })

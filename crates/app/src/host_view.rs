@@ -226,7 +226,7 @@ impl HostView {
         let (vx, vy, vw, vh);
         if session == SessionType::Wayland {
             status_label.set_label("Waiting for screen-sharing approval...");
-            let p = PortalSession::start().await?;
+            let p = PortalSession::start(config.resolution.width, config.resolution.height).await?;
             let (w, h) = p.size();
             (vx, vy, vw, vh) = (0, 0, w, h);
             portal = Some(p);

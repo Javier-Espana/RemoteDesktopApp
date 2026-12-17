@@ -175,7 +175,10 @@ impl HostPipeline {
 
         let video_src = if let Some(props) = pipewire_props {
             format!(
+                // The size caps matter: Mutter sizes the virtual monitor from the
+                // negotiated format, so an unconstrained source yields a tiny monitor.
                 "pipewiresrc {props} do-timestamp=true keepalive-time=1000 \
+                 ! video/x-raw,width={width},height={height} \
                  ! videorate ! video/x-raw,framerate={framerate}/1"
             )
         } else {
