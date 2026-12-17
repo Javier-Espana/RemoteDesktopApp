@@ -255,8 +255,25 @@ impl ClientView {
         // Attach mouse motion controller to video picture
         let motion_ctrl = gtk4::EventControllerMotion::new();
         let cap_motion = input_capture.clone();
+        let pic_for_motion = video_widget.picture().clone();
         motion_ctrl.connect_motion(move |_, x, y| {
-            cap_motion.handle_mouse_absolute(x, y);
+            // Normalize to the video area (0..1), compensating for letterboxing.
+            let (ww, wh) = (pic_for_motion.width() as f64, pic_for_motion.height() as f64);
+            let (vw, vh) = match pic_for_motion.paintable() {
+                Some(p) if p.intrinsic_width() > 0 && p.intrinsic_height() > 0 => {
+                    (p.intrinsic_width() as f64, p.intrinsic_height() as f64)
+                }
+                _ => return,
+            };
+            if ww <= 0.0 || wh <= 0.0 {
+                return;
+            }
+            let scale = (ww / vw).min(wh / vh);
+            let (dw, dh) = (vw * scale, vh * scale);
+            let (ox, oy) = ((ww - dw) / 2.0, (wh - dh) / 2.0);
+            let nx = ((x - ox) / dw).clamp(0.0, 1.0);
+            let ny = ((y - oy) / dh).clamp(0.0, 1.0);
+            cap_motion.handle_mouse_absolute(nx, ny);
         });
         video_widget.picture().add_controller(motion_ctrl);
 
@@ -297,7 +314,15 @@ impl ClientView {
         key_ctrl.connect_key_released(move |_, _keyval, keycode, _| {
             cap_key_released.handle_key(keycode, false);
         });
+        video_widget.picture().set_focusable(true);
+        video_widget.picture().set_can_focus(true);
         video_widget.picture().add_controller(key_ctrl);
+        let pic_focus = video_widget.picture().clone();
+        let focus_click = gtk4::GestureClick::new();
+        focus_click.connect_pressed(move |_, _, _, _| {
+            pic_focus.grab_focus();
+        });
+        video_widget.picture().add_controller(focus_click);
 
         // Connect button
         let is_conn = Arc::clone(&is_connected);

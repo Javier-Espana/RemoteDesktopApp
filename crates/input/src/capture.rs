@@ -54,8 +54,12 @@ impl InputCapture {
         let _ = self.sender.try_send(InputEvent::MouseScroll { dx, dy });
     }
 
-    /// Dispatch keyboard key event (using Linux evdev / XKB scancode).
+    /// Dispatch keyboard key event. Takes a GTK/XKB keycode.
     pub fn handle_key(&self, keycode: u32, pressed: bool) {
+        // GTK/XKB keycodes are evdev codes + 8; the protocol carries evdev codes.
+        let Some(keycode) = keycode.checked_sub(8).filter(|c| *c > 0) else {
+            return;
+        };
         let _ = self.sender.try_send(InputEvent::Key { keycode, pressed });
     }
 }

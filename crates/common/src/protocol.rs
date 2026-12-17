@@ -135,7 +135,7 @@ impl std::fmt::Display for Resolution {
 pub enum InputEvent {
     /// Mouse movement (relative coordinates).
     MouseMove { dx: f64, dy: f64 },
-    /// Mouse movement (absolute coordinates within the virtual display).
+    /// Mouse movement, absolute, normalized to 0.0..=1.0 across the video area.
     MouseMoveAbsolute { x: f64, y: f64 },
     /// Mouse button press/release.
     MouseButton {

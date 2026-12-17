@@ -9,6 +9,9 @@ use evdev::{
 use screenextend_common::protocol::{InputEvent, MouseButton};
 use tracing::{debug, info};
 
+/// Absolute axis range. Clients send coordinates normalized to 0.0..=1.0.
+const ABS_MAX: i32 = 65535;
+
 /// Manages a virtual mouse and keyboard device created through `/dev/uinput`.
 pub struct InputInjector {
     device: VirtualDevice,
@@ -18,7 +21,7 @@ impl InputInjector {
     /// Create and register the virtual input device.
     ///
     /// Requires write permissions to `/dev/uinput` (e.g. membership in the `input` group).
-    pub fn new(screen_width: u32, screen_height: u32) -> Result<Self> {
+    pub fn new(_screen_width: u32, _screen_height: u32) -> Result<Self> {
         let mut keys = AttributeSet::<KeyCode>::new();
 
         // Mouse buttons
@@ -41,10 +44,10 @@ impl InputInjector {
         rel_axes.insert(RelativeAxisCode::REL_HWHEEL);
 
         // Absolute axes (direct coordinates)
-        let abs_x_info = AbsInfo::new(0, 0, screen_width as i32, 0, 0, 1);
+        let abs_x_info = AbsInfo::new(0, 0, ABS_MAX, 0, 0, 1);
         let abs_x_setup = UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, abs_x_info);
 
-        let abs_y_info = AbsInfo::new(0, 0, screen_height as i32, 0, 0, 1);
+        let abs_y_info = AbsInfo::new(0, 0, ABS_MAX, 0, 0, 1);
         let abs_y_setup = UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, abs_y_info);
 
         let device = VirtualDevice::builder()
@@ -96,12 +99,12 @@ impl InputInjector {
                 raw_events.push(RawInputEvent::new(
                     EventType::ABSOLUTE.0,
                     AbsoluteAxisCode::ABS_X.0,
-                    *x as i32,
+                    (x.clamp(0.0, 1.0) * ABS_MAX as f64).round() as i32,
                 ));
                 raw_events.push(RawInputEvent::new(
                     EventType::ABSOLUTE.0,
                     AbsoluteAxisCode::ABS_Y.0,
-                    *y as i32,
+                    (y.clamp(0.0, 1.0) * ABS_MAX as f64).round() as i32,
                 ));
             }
             InputEvent::MouseButton { button, pressed } => {
@@ -117,7 +120,7 @@ impl InputInjector {
             }
             InputEvent::MouseScroll { dx, dy } => {
                 if *dy != 0.0 {
-                    let val = if *dy > 0.0 { 1 } else { -1 };
+                    let val = if *dy > 0.0 { -1 } else { 1 };
                     raw_events.push(RawInputEvent::new(
                         EventType::RELATIVE.0,
                         RelativeAxisCode::REL_WHEEL.0,
@@ -135,6 +138,7 @@ impl InputInjector {
             }
             InputEvent::Key { keycode, pressed } => {
                 let val = if *pressed { 1 } else { 0 };
+                // The protocol carries evdev codes (the client already removed GTK's +8).
                 raw_events.push(RawInputEvent::new(EventType::KEY.0, *keycode as u16, val));
             }
         }
