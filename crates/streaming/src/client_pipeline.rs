@@ -3,7 +3,7 @@
 //! Pipeline architecture:
 //! ```text
 //! webrtcbin → (pad-added) → rtph264depay → avdec_h264 → videoconvert → appsink
-//! webrtcbin → (pad-added) → rtpopusdepay → opusdec → audioconvert → autoaudiosink
+//! webrtcbin → (pad-added) → rtpopusdepay → opusdec → audioconvert → queue → pulsesink
 //! ```
 //!
 //! The appsink provides decoded video frames to the GTK4 rendering widget.
@@ -13,7 +13,13 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
+
+/// Audio kept in reserve to play through short network stalls.
+const AUDIO_CUSHION: Duration = Duration::from_millis(200);
+/// Most audio allowed to wait; beyond it the oldest is dropped.
+const AUDIO_MAX_DELAY: Duration = Duration::from_millis(350);
 
 /// Callback type for receiving decoded video frames.
 pub type FrameCallback = Arc<Mutex<Option<Box<dyn Fn(gstreamer::Sample) + Send + 'static>>>>;
@@ -248,13 +254,37 @@ impl ClientPipeline {
             .build()
             .context("Failed to create audioconvert")?;
 
-        let sink = gstreamer::ElementFactory::make("autoaudiosink")
+        // Wi-Fi stalls deliver audio late, in bursts. Play it in arrival order
+        // from a small cushion, and drop the oldest audio when the burst leaves
+        // more than AUDIO_MAX_DELAY: a clocked sink would fall further behind
+        // with every stall instead.
+        let cushion = gstreamer::ElementFactory::make("queue")
+            .property("max-size-time", AUDIO_MAX_DELAY.as_nanos() as u64)
+            .property("max-size-buffers", 0u32)
+            .property("max-size-bytes", 0u32)
+            .property_from_str("leaky", "downstream")
             .build()
-            .context("Failed to create autoaudiosink")?;
+            .context("Failed to create audio queue")?;
+        // Holding back the first buffer lets the cushion fill up.
+        cushion
+            .static_pad("src")
+            .context("No src pad on audio queue")?
+            .add_probe(gstreamer::PadProbeType::BUFFER, |_, _| {
+                std::thread::sleep(AUDIO_CUSHION);
+                gstreamer::PadProbeReturn::Remove
+            });
 
-        pipeline.add_many([&depay, &decoder, &convert, &sink])?;
-        gstreamer::Element::link_many([&depay, &decoder, &convert, &sink])?;
+        let sink = gstreamer::ElementFactory::make("pulsesink")
+            .property("buffer-time", 60_000i64)
+            .build()
+            .or_else(|_| gstreamer::ElementFactory::make("autoaudiosink").build())
+            .context("Failed to create audio sink")?;
+        sink.set_property("sync", false);
 
+        pipeline.add_many([&depay, &decoder, &convert, &cushion, &sink])?;
+        gstreamer::Element::link_many([&depay, &decoder, &convert, &cushion, &sink])?;
+
+        cushion.sync_state_with_parent()?;
         depay.sync_state_with_parent()?;
         decoder.sync_state_with_parent()?;
         convert.sync_state_with_parent()?;
