@@ -18,7 +18,76 @@ use ashpd::desktop::Session;
 use ashpd::desktop::PersistMode;
 use screenextend_common::protocol::{InputEvent, MouseButton};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+use ashpd::zbus;
+use ashpd::zbus::zvariant::OwnedValue;
+
+/// Where the virtual monitor sits inside the desktop (logical pixels).
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    /// Top-left corner of the whole desktop (union of all monitors).
+    desk_x: i32,
+    desk_y: i32,
+    /// Top-left corner of the virtual monitor.
+    mon_x: i32,
+    mon_y: i32,
+}
+
+/// Software pointer tracking. Mutter rejects `NotifyPointerMotionAbsolute` on
+/// virtual-monitor streams ("Invalid position" for every coordinate), so the
+/// pointer is driven with relative motion instead. The estimate is calibrated
+/// by slamming the pointer into the desktop's top-left corner (a known point).
+struct PointerState {
+    est: (f64, f64),
+    calibrated: bool,
+    last_event: Instant,
+}
+
+/// Idle time after which the pointer is calibrated again (the host user may
+/// have moved the physical mouse meanwhile).
+const RECALIBRATE_AFTER: Duration = Duration::from_millis(1500);
+
+type MonitorsRaw = Vec<(
+    (String, String, String, String),
+    Vec<(String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>)>,
+    HashMap<String, OwnedValue>,
+)>;
+type LogicalRaw = Vec<(
+    i32, i32, f64, u32, bool,
+    Vec<(String, String, String, String)>,
+    HashMap<String, OwnedValue>,
+)>;
+
+/// Read monitor positions from Mutter and find the virtual monitor.
+async fn read_layout() -> Result<Layout> {
+    let conn = zbus::Connection::session().await?;
+    let reply = conn
+        .call_method(
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "/org/gnome/Mutter/DisplayConfig",
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "GetCurrentState",
+            &(),
+        )
+        .await?;
+    let (_serial, _monitors, logical, _props): (u32, MonitorsRaw, LogicalRaw, HashMap<String, OwnedValue>) =
+        reply.body().deserialize()?;
+
+    let desk_x = logical.iter().map(|l| l.0).min().unwrap_or(0);
+    let desk_y = logical.iter().map(|l| l.1).min().unwrap_or(0);
+    // Virtual monitors created through ScreenCast are named "Meta-N"; if several
+    // exist (stale sessions) the newest one is the last.
+    let virt = logical
+        .iter()
+        .rev()
+        .find(|l| l.5.iter().any(|m| m.0.starts_with("Meta-")))
+        .ok_or_else(|| anyhow!("Virtual monitor not found in Mutter layout"))?;
+    Ok(Layout { desk_x, desk_y, mon_x: virt.0, mon_y: virt.1 })
+}
 
 /// A running portal session: virtual monitor + PipeWire stream + input injection.
 pub struct PortalSession {
@@ -26,8 +95,9 @@ pub struct PortalSession {
     session: Session<RemoteDesktop>,
     _pw_fd: OwnedFd,
     node_id: u32,
-    stream_id: u32,
     size: (i32, i32),
+    layout: Option<Layout>,
+    pointer: Mutex<PointerState>,
 }
 
 impl PortalSession {
@@ -89,7 +159,35 @@ impl PortalSession {
             node_id, size.0, size.1, reported
         );
 
-        Ok(Self { rd, session, _pw_fd: pw_fd, node_id, stream_id: node_id, size })
+        // The monitor may take a moment to appear in Mutter's layout.
+        let mut layout = None;
+        for _ in 0..10 {
+            match read_layout().await {
+                Ok(l) => {
+                    layout = Some(l);
+                    break;
+                }
+                Err(e) => {
+                    warn!("Reading monitor layout: {:#}", e);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+        info!("Virtual monitor layout: {:?}", layout);
+
+        Ok(Self {
+            rd,
+            session,
+            _pw_fd: pw_fd,
+            node_id,
+            size,
+            layout,
+            pointer: Mutex::new(PointerState {
+                est: (0.0, 0.0),
+                calibrated: false,
+                last_event: Instant::now(),
+            }),
+        })
     }
 
     /// `fd=<n> path=<node>` properties for `pipewiresrc`.
@@ -111,17 +209,38 @@ impl PortalSession {
                 self.rd.notify_pointer_motion(s, *dx, *dy, Default::default()).await?
             }
             InputEvent::MouseMoveAbsolute { x, y } => {
-                // Valid positions are 0..size-1; exactly `size` is rejected as invalid.
+                let Some(layout) = self.layout else {
+                    return Ok(());
+                };
                 let (w, h) = ((self.size.0 - 1).max(1) as f64, (self.size.1 - 1).max(1) as f64);
-                self.rd
-                    .notify_pointer_motion_absolute(
-                        s,
-                        self.stream_id,
-                        (x.clamp(0.0, 1.0) * w).floor().min(w),
-                        (y.clamp(0.0, 1.0) * h).floor().min(h),
-                        Default::default(),
+                let target = (
+                    (layout.mon_x - layout.desk_x) as f64 + (x.clamp(0.0, 1.0) * w).round(),
+                    (layout.mon_y - layout.desk_y) as f64 + (y.clamp(0.0, 1.0) * h).round(),
+                );
+                let (recalibrate, from) = {
+                    let st = self.pointer.lock().unwrap();
+                    (
+                        !st.calibrated || st.last_event.elapsed() > RECALIBRATE_AFTER,
+                        st.est,
                     )
-                    .await?
+                };
+                let from = if recalibrate {
+                    // Slam into the desktop's top-left corner: a known position.
+                    self.rd
+                        .notify_pointer_motion(s, -100_000.0, -100_000.0, Default::default())
+                        .await?;
+                    (0.0, 0.0)
+                } else {
+                    from
+                };
+                let (dx, dy) = (target.0 - from.0, target.1 - from.1);
+                if dx != 0.0 || dy != 0.0 {
+                    self.rd.notify_pointer_motion(s, dx, dy, Default::default()).await?;
+                }
+                let mut st = self.pointer.lock().unwrap();
+                st.est = target;
+                st.calibrated = true;
+                st.last_event = Instant::now();
             }
             InputEvent::MouseButton { button, pressed } => {
                 let code = match button {
