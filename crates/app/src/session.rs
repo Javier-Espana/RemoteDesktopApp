@@ -69,11 +69,13 @@ pub async fn run_client_session(
     if tunnel.is_some() {
         pipeline.use_tunnel();
     }
+    let mut rx_guard = input_rx.lock().await;
+    // Input queued after the previous session ended must not reach this host.
+    while rx_guard.try_recv().is_ok() {}
     running.store(true, Ordering::SeqCst);
     on_connected();
     info!("Connected to host. Streaming started.");
 
-    let mut rx_guard = input_rx.lock().await;
     while running.load(Ordering::SeqCst) {
         tokio::select! {
             Some(local) = ice_rx.recv() => {
