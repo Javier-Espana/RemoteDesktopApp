@@ -57,7 +57,8 @@ pub async fn run_client_session(
 
     pipeline.start().context("Failed to start pipeline")?;
 
-    let mut ice_rx = match negotiate_as_client(&mut channel, pipeline.webrtcbin()).await {
+    // The tunnel must live as long as the session.
+    let (mut ice_rx, tunnel) = match negotiate_as_client(&mut channel, pipeline.webrtcbin()).await {
         Ok(rx) => rx,
         Err(e) => {
             let _ = pipeline.stop();
@@ -65,6 +66,9 @@ pub async fn run_client_session(
         }
     };
 
+    if tunnel.is_some() {
+        pipeline.use_tunnel();
+    }
     running.store(true, Ordering::SeqCst);
     on_connected();
     info!("Connected to host. Streaming started.");

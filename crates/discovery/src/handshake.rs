@@ -18,6 +18,7 @@ pub struct SignalingChannel {
     peer_addr: SocketAddr,
     /// Partially-read line, kept across cancelled `recv()` calls (select! safety).
     partial: Vec<u8>,
+    local_addr: Option<SocketAddr>,
 }
 
 impl SignalingChannel {
@@ -25,12 +26,14 @@ impl SignalingChannel {
     fn new(stream: TcpStream, peer_addr: SocketAddr) -> Self {
         // Input events are tiny; do not let Nagle hold them back.
         let _ = stream.set_nodelay(true);
+        let local_addr = stream.local_addr().ok();
         let (read_half, write_half) = tokio::io::split(stream);
         Self {
             reader: BufReader::new(read_half),
             writer: BufWriter::new(write_half),
             peer_addr,
             partial: Vec::new(),
+            local_addr,
         }
     }
 
@@ -74,6 +77,11 @@ impl SignalingChannel {
     }
 
     /// Get the peer's address.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
+    }
+
+    /// Address of the other side.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
     }

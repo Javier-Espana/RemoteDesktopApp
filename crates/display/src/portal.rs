@@ -17,7 +17,7 @@ use ashpd::desktop::screencast::{
 use ashpd::desktop::Session;
 use ashpd::desktop::PersistMode;
 use screenextend_common::protocol::{InputEvent, MouseButton};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -93,7 +93,7 @@ async fn read_layout() -> Result<Layout> {
 pub struct PortalSession {
     rd: RemoteDesktop,
     session: Session<RemoteDesktop>,
-    _pw_fd: OwnedFd,
+    sc: Screencast,
     node_id: u32,
     size: (i32, i32),
     /// Read lazily: the monitor only exists once a client consumes the stream.
@@ -131,10 +131,9 @@ impl PortalSession {
             SelectSourcesOptions::default()
                 .set_sources(SourceType::VIRTUAL)
                 .set_multiple(false)
-                // Known limit (GNOME 50): moving only the cursor produces no new
-                // frame on a virtual monitor; it shows up with the next redraw.
-                // METADATA is no way out: pipewiresrc drops cursor-only buffers.
-                .set_cursor_mode(CursorMode::EMBEDDED),
+                // Cursor-only moves produce no frame in EMBEDDED mode (GNOME 50);
+                // the capture code draws the cursor from this metadata instead.
+                .set_cursor_mode(CursorMode::METADATA),
         )
         .await?
         .response()
@@ -160,11 +159,6 @@ impl PortalSession {
         let reported = stream.size();
         let size = (width as i32, height as i32);
 
-        let pw_fd = sc
-            .open_pipe_wire_remote(&session, Default::default())
-            .await
-            .context("Failed to open PipeWire remote")?;
-
         info!(
             "Portal session ready: node={} size={}x{} (portal reported {:?})",
             node_id, size.0, size.1, reported
@@ -173,7 +167,7 @@ impl PortalSession {
         Ok(Self {
             rd,
             session,
-            _pw_fd: pw_fd,
+            sc,
             node_id,
             size,
             layout: Mutex::new(None),
@@ -185,9 +179,24 @@ impl PortalSession {
         })
     }
 
-    /// `fd=<n> path=<node>` properties for `pipewiresrc`.
-    pub fn pipewiresrc_props(&self) -> String {
-        format!("fd={} path={}", self._pw_fd.as_raw_fd(), self.node_id)
+    /// Open a PipeWire connection for one capture; returns it with the node id.
+    ///
+    /// The monitor exists only while a capture runs, so what is known about its
+    /// position and the pointer is discarded here.
+    pub async fn open_stream(&self) -> Result<(OwnedFd, u32)> {
+        *self.layout.lock().unwrap() = None;
+        self.pointer.lock().unwrap().calibrated = false;
+        // The portal was once seen never answering this call; do not hang with it.
+        for attempt in 1..=3 {
+            let open = self.sc.open_pipe_wire_remote(&self.session, Default::default());
+            match tokio::time::timeout(Duration::from_secs(2), open).await {
+                Ok(fd) => {
+                    return Ok((fd.context("Failed to open PipeWire remote")?, self.node_id));
+                }
+                Err(_) => warn!("Portal did not answer OpenPipeWireRemote (attempt {})", attempt),
+            }
+        }
+        Err(anyhow!("Portal does not answer OpenPipeWireRemote"))
     }
 
     /// Size of the virtual monitor in logical pixels.

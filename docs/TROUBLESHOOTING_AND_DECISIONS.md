@@ -143,15 +143,28 @@ que el daemon ya esté cerrando.
 El tipo de servicio también debe respetar ese límite. Por eso se usa
 `_screenextend._tcp.local.` en lugar de `_linux-screenextend._tcp.local.`.
 
-## 7. Estado actual de Wayland
+## 7. Wayland (GNOME): monitor virtual, cursor y red
 
-La captura Wayland usa `pipewiresrc` y los portales de escritorio. No existe una API
-única para crear un monitor virtual en GNOME, KDE, wlroots y otros compositores, por
-lo que esta versión no puede prometer todavía una pantalla extendida real en todas
-las sesiones Wayland. En ese caso debe usarse X11 para la salida virtual, o continuar
-el trabajo específico del compositor antes de habilitar una disposición izquierda /
-derecha.
+Comprobado en GNOME 50 entre dos equipos por WiFi.
 
-El siguiente paso técnico es separar el contrato de captura del contrato de salida:
-la pantalla remota debe anunciar resolución y posición, y el Host debe aplicar esa
-geometría al backend de display antes de iniciar la captura y la inyección de input.
+- **Tamaño del monitor virtual:** Mutter lo crea con el tamaño que negocia quien
+  consume el vídeo, y solo existe mientras hay una captura activa.
+- **Ratón:** el portal rechaza `NotifyPointerMotionAbsolute` en monitores virtuales
+  (`Invalid position`). Se usa movimiento relativo, calibrado contra la esquina del
+  monitor virtual. Supone monitores en fila y alineados por arriba.
+- **Cursor:** si solo se mueve el cursor, Mutter no envía fotogramas nuevos, y
+  `pipewiresrc` descarta los búferes que solo traen cursor. Por eso la captura es
+  propia (`crates/streaming/csrc/capture.c`) y dibuja el cursor. Mutter envía el
+  dibujo del cursor una sola vez por sesión: hay que conservarlo entre conexiones.
+- **Red:** se midieron ráfagas de cientos de paquetes UDP perdidos a cualquier
+  bitrate. Los paquetes de WebRTC viajan por un túnel TCP (`tunnel.rs`), todavía
+  cifrados; si la red se atasca se omiten fotogramas antes de codificar. Si el
+  túnel no se puede abrir, se usa UDP.
+
+### Pruebas sin interfaz gráfica
+
+```
+screenextend-app host --pin 4821 --duration 300
+screenextend-app client <ip> 4821 --script "sweep;move:0.5,0.5;click" --save-frame f.ppm
+RUST_LOG=screenextend_streaming=trace ...   # sigue cada fotograma por etapa
+```

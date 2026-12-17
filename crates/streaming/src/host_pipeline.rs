@@ -6,9 +6,69 @@
 //! pulsesrc  → audioconvert → opusenc               → rtpopuspay → webrtcbin
 //! ```
 
+use crate::capture::{Capture, PipewireSource};
+use crate::tunnel::Tunnel;
 use anyhow::{Context, Result};
 use gstreamer::prelude::*;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info};
+
+/// With a TCP tunnel pacing only protects the local relay's socket buffer.
+const TUNNEL_PACE_KBPS: u32 = 200_000;
+/// Unsent bytes at which new frames are skipped (about 60 ms at 5 Mbps).
+const MAX_BACKLOG: usize = 40_000;
+
+/// Sending speed while a frame goes out: above the average bitrate so frames
+/// are not delayed much, but far from line rate.
+fn pace_for(bitrate_kbps: u32) -> u32 {
+    (bitrate_kbps * 3 / 2).max(8_000)
+}
+
+/// Spread the packets of each frame over time.
+///
+/// webrtcbin sends a whole frame at once; a keyframe is hundreds of packets and
+/// overflows the socket buffer or the Wi-Fi queue, losing most of it. Sleeping
+/// here blocks the encoder, so stale frames are dropped at the leaky queue
+/// before it instead of piling up.
+fn pace_packets(pad: &gstreamer::Pad, kbps: Arc<AtomicU32>) {
+    let next = Mutex::new(Instant::now());
+    let wait = move |bytes: usize| {
+        let cost = Duration::from_micros(bytes as u64 * 8_000 / kbps.load(Ordering::Relaxed) as u64);
+        let now = Instant::now();
+        let mut next = next.lock().unwrap();
+        // Small allowance, so that we sleep rarely but long enough to be exact.
+        if *next > now + Duration::from_millis(3) {
+            std::thread::sleep(*next - now);
+        }
+        *next = (*next).max(now) + cost;
+    };
+    use gstreamer::{PadProbeData, PadProbeReturn, PadProbeType};
+    pad.add_probe(PadProbeType::BUFFER | PadProbeType::BUFFER_LIST, move |pad, info| {
+        match &info.data {
+            Some(PadProbeData::Buffer(b)) => {
+                wait(b.size());
+                PadProbeReturn::Ok
+            }
+            Some(PadProbeData::BufferList(list)) => {
+                let Some(peer) = pad.peer() else { return PadProbeReturn::Ok };
+                // Deliver the list packet by packet ourselves.
+                let mut flow = Ok(gstreamer::FlowSuccess::Ok);
+                for b in list.iter_owned() {
+                    wait(b.size());
+                    flow = peer.chain(b);
+                    if flow.is_err() {
+                        break;
+                    }
+                }
+                info.flow_res = flow;
+                PadProbeReturn::Handled
+            }
+            _ => PadProbeReturn::Ok,
+        }
+    });
+}
 
 /// Seconds between periodic keyframes. They are large and cause bursts; after
 /// packet loss the client requests one explicitly (RTCP PLI).
@@ -155,7 +215,7 @@ mod tests {
         c.update(lossy); // same report seen again
         assert_eq!(c.current(), once);
         for _ in 0..50 { c.update(NetworkStats { rtt_ms: 300.0, loss: 0.5 }); }
-        assert_eq!(c.current(), 800);
+        assert_eq!(c.current(), BitrateController::MIN_KBPS);
         for _ in 0..200 { c.update(good); }
         assert_eq!(c.current(), 15_000);
     }
@@ -195,7 +255,7 @@ pub struct BitrateController {
 }
 
 impl BitrateController {
-    const MIN_KBPS: u32 = 800;
+    const MIN_KBPS: u32 = 2_000;
     const START_KBPS: u32 = 4_000;
 
     pub fn new(max: u32) -> Self {
@@ -232,6 +292,11 @@ impl BitrateController {
 
 /// Host-side streaming pipeline.
 pub struct HostPipeline {
+    /// Declared first: stops feeding frames before the pipeline goes away.
+    _capture: Option<Capture>,
+    pace_kbps: Arc<AtomicU32>,
+    /// Bytes queued in the TCP tunnel, when there is one.
+    backlog: Arc<Mutex<Option<Arc<AtomicUsize>>>>,
     pipeline: gstreamer::Pipeline,
     webrtcbin: gstreamer::Element,
     _bus_watch: gstreamer::bus::BusWatchGuard,
@@ -247,7 +312,7 @@ impl HostPipeline {
         height: u32,
         framerate: u32,
         bitrate_kbps: u32,
-        pipewire_props: Option<&str>,
+        pipewire: Option<PipewireSource>,
     ) -> Result<Self> {
         gstreamer::init().context("Failed to initialize GStreamer")?;
 
@@ -257,17 +322,11 @@ impl HostPipeline {
         let encoder = H264Encoder::detect_best();
         let encoder_str = encoder.to_pipeline_str(bitrate_kbps, framerate);
 
-        let video_src = if let Some(props) = pipewire_props {
-            // The size caps matter: Mutter sizes the virtual monitor from the
-            // negotiated format, so an unconstrained source yields a tiny monitor.
-            //
-            // `videorate` must only drop: when producing a constant rate it holds
-            // each frame until the next one, and the compositor sends frames only
-            // on damage, which would delay them up to a keepalive.
+        let video_src = if pipewire.is_some() {
             format!(
-                "pipewiresrc {props} do-timestamp=true keepalive-time=100 \
-                 ! video/x-raw,width={width},height={height} \
-                 ! videorate drop-only=true max-rate={framerate}"
+                "appsrc name=screen is-live=true do-timestamp=true format=time \
+                 max-buffers=1 leaky-type=downstream \
+                 caps=video/x-raw,format=BGRx,width={width},height={height},framerate={framerate}/1"
             )
         } else {
             format!(
@@ -283,7 +342,7 @@ impl HostPipeline {
              ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
              ! videoconvert \
              ! {encoder_str} \
-             ! rtph264pay config-interval=-1 pt=96 aggregate-mode=zero-latency \
+             ! rtph264pay name=pay config-interval=-1 pt=96 aggregate-mode=zero-latency \
              ! application/x-rtp,media=video,encoding-name=H264,payload=96 \
              ! webrtcbin name=sendrecv bundle-policy=max-bundle \
              \
@@ -310,19 +369,24 @@ impl HostPipeline {
             .by_name("sendrecv")
             .context("webrtcbin element 'sendrecv' not found in pipeline")?;
 
-        crate::trace_flow(&pipeline, &["pipewiresrc", "videorate", "x264enc", "nvh264enc", "rtph264pay"]);
+        crate::trace_flow(&pipeline, &["appsrc", "x264enc", "nvh264enc", "rtph264pay"]);
 
         // Disable STUN/TURN (not needed for LAN)
         webrtcbin.set_property_from_str("stun-server", "");
 
-        // Retransmit lost packets (Wi-Fi) instead of showing corruption.
-        for i in 0..2i32 {
-            if let Some(t) = webrtcbin
-                .emit_by_name::<Option<gstreamer::glib::Object>>("get-transceiver", &[&i])
-            {
-                t.set_property("do-nack", true);
+        let pace_kbps = Arc::new(AtomicU32::new(pace_for(bitrate_kbps)));
+        if let Some(pad) = pipeline.by_name("pay").and_then(|e| e.static_pad("src")) {
+            pace_packets(&pad, Arc::clone(&pace_kbps));
+        }
+        // Lost keyframes make the client ask for more keyframes: limit the rate.
+        for e in pipeline.iterate_elements().into_iter().flatten() {
+            if e.has_property("min-force-key-unit-interval", None) {
+                e.set_property("min-force-key-unit-interval", 500_000_000u64);
             }
         }
+
+        // Retransmit lost packets (Wi-Fi) instead of showing corruption.
+        crate::signaling::set_nack(&webrtcbin, true);
 
         // Setup bus error handling
         let bus = pipeline.bus().context("No bus on pipeline")?;
@@ -365,11 +429,36 @@ impl HostPipeline {
         })
         .context("Failed to add bus watch")?;
 
+        let backlog: Arc<Mutex<Option<Arc<AtomicUsize>>>> = Arc::default();
+        let capture = match pipewire {
+            Some(source) => {
+                let screen = pipeline
+                    .by_name("screen")
+                    .and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok())
+                    .context("appsrc element 'screen' not found in pipeline")?;
+                let backlog = Arc::clone(&backlog);
+                Some(Capture::start(source, (width, height), framerate, move |frame| {
+                    // The network is behind: skip now, the image is offered again.
+                    let late = backlog.lock().unwrap().as_ref()
+                        .is_some_and(|b| b.load(Ordering::Relaxed) > MAX_BACKLOG);
+                    if late {
+                        return;
+                    }
+                    // Fails only while the pipeline is not running: skip the frame.
+                    let _ = screen.push_buffer(gstreamer::Buffer::from_slice(frame.to_vec()));
+                })?)
+            }
+            None => None,
+        };
+
         info!("Host pipeline created successfully");
 
         Ok(Self {
             pipeline,
             webrtcbin,
+            _capture: capture,
+            pace_kbps,
+            backlog,
             _bus_watch: bus_watch,
             encoder,
         })
@@ -380,8 +469,17 @@ impl HostPipeline {
         self.encoder
     }
 
+    /// Media goes through a TCP tunnel: let it control the flow.
+    pub fn use_tunnel(&self, tunnel: &Tunnel) {
+        *self.backlog.lock().unwrap() = Some(tunnel.backlog());
+        self.pace_kbps.store(TUNNEL_PACE_KBPS, Ordering::Relaxed);
+    }
+
     /// Dynamically update video bitrate in kbps during active streaming.
     pub fn set_bitrate(&self, bitrate_kbps: u32) -> Result<()> {
+        if self.backlog.lock().unwrap().is_none() {
+            self.pace_kbps.store(pace_for(bitrate_kbps), Ordering::Relaxed);
+        }
         let encoder_names = ["x264enc", "nvh264enc", "vaapih264enc"];
         for element in self.pipeline.iterate_elements() {
             if let Ok(element) = element {

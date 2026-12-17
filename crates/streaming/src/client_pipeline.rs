@@ -11,6 +11,7 @@
 use anyhow::{Context, Result};
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error, info, warn};
 
@@ -22,6 +23,7 @@ pub struct ClientPipeline {
     pipeline: gstreamer::Pipeline,
     webrtcbin: gstreamer::Element,
     frame_callback: FrameCallback,
+    tunnelled: Arc<AtomicBool>,
     _bus_watch: gstreamer::bus::BusWatchGuard,
 }
 
@@ -43,6 +45,28 @@ impl ClientPipeline {
             .context("Failed to create webrtcbin element")?;
 
         pipeline.add(&webrtcbin).context("Failed to add webrtcbin to pipeline")?;
+
+        // Inside a TCP tunnel packets can be late but never lost: waiting is right,
+        // giving up on them would break every following frame.
+        let tunnelled = Arc::new(AtomicBool::new(false));
+        if let Some(rtpbin) = webrtcbin
+            .downcast_ref::<gstreamer::Bin>()
+            .and_then(|b| b.by_name("rtpbin"))
+        {
+            let tunnelled = Arc::clone(&tunnelled);
+            rtpbin.connect("new-jitterbuffer", false, move |args| {
+                if tunnelled.load(Ordering::Relaxed) {
+                    if let Ok(jb) = args[1].get::<gstreamer::Element>() {
+                        jb.set_property("do-lost", false);
+                        jb.set_property("do-retransmission", false);
+                        jb.set_property("drop-on-latency", false);
+                    }
+                }
+                None
+            });
+        } else {
+            warn!("rtpbin not found inside webrtcbin");
+        }
 
         webrtcbin.connect("on-new-transceiver", false, |args| {
             if let Ok(t) = args[1].get::<gstreamer::glib::Object>() {
@@ -126,6 +150,7 @@ impl ClientPipeline {
             pipeline,
             webrtcbin,
             frame_callback,
+            tunnelled,
             _bus_watch: bus_watch,
         })
     }
@@ -139,10 +164,13 @@ impl ClientPipeline {
         let depay = gstreamer::ElementFactory::make("rtph264depay")
             // Keyframes are rare: ask for one when packets are lost.
             .property("request-keyframe", true)
+            // Better a short freeze than grey blocks.
+            .property("wait-for-keyframe", true)
             .build()
             .context("Failed to create rtph264depay")?;
 
         let decoder = gstreamer::ElementFactory::make("avdec_h264")
+            .property("output-corrupt", false)
             .build()
             .context("Failed to create avdec_h264")?;
 
@@ -179,7 +207,13 @@ impl ClientPipeline {
         );
 
         pipeline.add_many([&depay, &decoder, &convert, appsink.upcast_ref()])?;
-        gstreamer::Element::link_many([&depay, &decoder, &convert, appsink.upcast_ref()])?;
+        // `wait-for-keyframe` only works on whole access units.
+        let access_units = gstreamer::Caps::builder("video/x-h264")
+            .field("stream-format", "byte-stream")
+            .field("alignment", "au")
+            .build();
+        depay.link_filtered(&decoder, &access_units)?;
+        gstreamer::Element::link_many([&decoder, &convert, appsink.upcast_ref()])?;
 
         depay.sync_state_with_parent()?;
         decoder.sync_state_with_parent()?;
@@ -234,6 +268,11 @@ impl ClientPipeline {
 
         info!("Audio decoder chain linked successfully");
         Ok(())
+    }
+
+    /// Media arrives through a TCP tunnel.
+    pub fn use_tunnel(&self) {
+        self.tunnelled.store(true, Ordering::Relaxed);
     }
 
     /// Get a reference to the webrtcbin element (for signaling).

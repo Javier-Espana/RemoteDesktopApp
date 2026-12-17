@@ -27,7 +27,7 @@ impl Default for AppConfig {
             signaling_port: crate::protocol::DEFAULT_SIGNALING_PORT,
             resolution: Resolution::fhd(),
             framerate: 60,
-            video_bitrate_kbps: 15_000,
+            video_bitrate_kbps: 8_000,
             prefer_hw_encoding: true,
         }
     }

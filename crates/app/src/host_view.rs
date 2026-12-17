@@ -13,6 +13,7 @@ use screenextend_discovery::mdns::DiscoveryService;
 use screenextend_display::create_display_backend;
 use screenextend_display::portal::PortalSession;
 use screenextend_input::InputInjector;
+use screenextend_streaming::capture::PipewireSource;
 use screenextend_streaming::host_pipeline::{BitrateController, HostPipeline, NetworkStats};
 use screenextend_streaming::signaling::negotiate_as_host;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -275,7 +276,17 @@ impl HostView {
             set_status("Client connected! Streaming...");
             info!("Client connected successfully");
 
-            let pw_props = portal.as_ref().map(|p| p.pipewiresrc_props());
+            let pipewire = match portal.as_ref() {
+                Some(p) => match p.open_stream().await {
+                    Ok((fd, node_id)) => Some(PipewireSource { fd, node_id }),
+                    Err(e) => {
+                        warn!("{:#}", e);
+                        set_status(&format!("Error: {:#}", e));
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let mut bitrate = BitrateController::new(config.video_bitrate_kbps);
             let mut stats_tick = tokio::time::interval(tokio::time::Duration::from_millis(250));
             let session_start = std::time::Instant::now();
@@ -285,7 +296,7 @@ impl HostView {
                 vx, vy, vw, vh,
                 config.framerate,
                 bitrate.current(),
-                pw_props.as_deref(),
+                pipewire,
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -298,7 +309,7 @@ impl HostView {
             pipeline.create_input_data_channel()?;
             pipeline.start()?;
 
-            let mut ice_rx = match negotiate_as_host(&mut channel, pipeline.webrtcbin()).await {
+            let (mut ice_rx, tunnel) = match negotiate_as_host(&mut channel, pipeline.webrtcbin()).await {
                 Ok(rx) => rx,
                 Err(e) => {
                     warn!("WebRTC negotiation failed: {:#}", e);
@@ -306,6 +317,9 @@ impl HostView {
                     continue;
                 }
             };
+            if let Some(t) = &tunnel {
+                pipeline.use_tunnel(t);
+            }
 
             while running_flag.load(Ordering::SeqCst) {
                 tokio::select! {
