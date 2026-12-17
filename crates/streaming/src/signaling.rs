@@ -11,158 +11,92 @@ use screenextend_common::protocol::*;
 use screenextend_discovery::handshake::SignalingChannel;
 use tracing::{debug, error, info};
 
-/// Run WebRTC signaling as the host (offerer).
-///
-/// Creates the SDP offer from webrtcbin, sends it to the client,
-/// receives the answer, and exchanges ICE candidates.
-pub async fn negotiate_as_host(
-    channel: &mut SignalingChannel,
-    webrtcbin: &gstreamer::Element,
-) -> Result<()> {
-    info!("Starting WebRTC negotiation as host (offerer)");
+/// Receiver of locally gathered ICE candidates, to be forwarded to the peer.
+pub type LocalIce = tokio::sync::mpsc::Receiver<IceCandidatePayload>;
 
-    // Create offer
-    let offer = create_offer(webrtcbin).await?;
-    let sdp_text = offer.sdp().to_string();
-
-    // Send SDP offer
-    channel
-        .send(&SignalingMessage::SdpOffer(SdpPayload {
-            sdp_type: "offer".into(),
-            sdp: sdp_text,
-        }))
-        .await
-        .context("Failed to send SDP offer")?;
-
-    info!("Sent SDP offer, waiting for answer...");
-
-    // Receive SDP answer
-    let answer_sdp = loop {
-        match channel.recv().await? {
-            SignalingMessage::SdpAnswer(payload) => {
-                break payload.sdp;
-            }
-            SignalingMessage::IceCandidate(ice) => {
-                // Client may send ICE candidates before the answer
-                apply_ice_candidate(webrtcbin, &ice)?;
-            }
-            other => {
-                debug!("Ignoring message during negotiation: {:?}", other);
-            }
-        }
-    };
-
-    // Apply the remote answer
-    apply_answer(webrtcbin, &answer_sdp)?;
-    info!("Applied remote SDP answer");
-
-    // Exchange ICE candidates (in background)
-    exchange_ice_candidates(channel, webrtcbin).await?;
-
-    Ok(())
-}
-
-/// Run WebRTC signaling as the client (answerer).
-///
-/// Receives the SDP offer from the host, creates an answer,
-/// and exchanges ICE candidates.
-pub async fn negotiate_as_client(
-    channel: &mut SignalingChannel,
-    webrtcbin: &gstreamer::Element,
-) -> Result<()> {
-    info!("Starting WebRTC negotiation as client (answerer)");
-
-    // Receive SDP offer
-    let offer_sdp = loop {
-        match channel.recv().await? {
-            SignalingMessage::SdpOffer(payload) => {
-                break payload.sdp;
-            }
-            other => {
-                debug!("Ignoring message while waiting for offer: {:?}", other);
-            }
-        }
-    };
-
-    // Apply the remote offer
-    apply_offer(webrtcbin, &offer_sdp)?;
-    info!("Applied remote SDP offer");
-
-    // Create answer
-    let answer = create_answer(webrtcbin).await?;
-    let sdp_text = answer.sdp().to_string();
-
-    // Send SDP answer
-    channel
-        .send(&SignalingMessage::SdpAnswer(SdpPayload {
-            sdp_type: "answer".into(),
-            sdp: sdp_text,
-        }))
-        .await
-        .context("Failed to send SDP answer")?;
-
-    info!("Sent SDP answer");
-
-    // Exchange ICE candidates
-    exchange_ice_candidates(channel, webrtcbin).await?;
-
-    Ok(())
-}
-
-/// Exchange ICE candidates between peers.
-///
-/// This runs in a loop, sending local candidates and receiving remote ones.
-pub async fn exchange_ice_candidates(
-    channel: &mut SignalingChannel,
-    webrtcbin: &gstreamer::Element,
-) -> Result<()> {
-    // Set up a channel to receive local ICE candidates from the webrtcbin callback
-    let (ice_tx, mut ice_rx) = tokio::sync::mpsc::channel::<IceCandidatePayload>(32);
-
-    // Connect to on-ice-candidate signal
-    let ice_tx_clone = ice_tx.clone();
+/// Start collecting local ICE candidates. Must be called before `set-local-description`.
+fn watch_local_ice(webrtcbin: &gstreamer::Element) -> LocalIce {
+    let (tx, rx) = tokio::sync::mpsc::channel::<IceCandidatePayload>(64);
     webrtcbin.connect("on-ice-candidate", false, move |args| {
         let sdp_m_line_index = args[1].get::<u32>().unwrap();
         let candidate = args[2].get::<String>().unwrap();
-
         debug!("Local ICE candidate: {} (mline={})", candidate, sdp_m_line_index);
-
-        let payload = IceCandidatePayload {
-            candidate,
-            sdp_m_line_index,
-        };
-
-        // Use try_send since we're in a sync callback
-        if let Err(e) = ice_tx_clone.try_send(payload) {
+        if let Err(e) = tx.try_send(IceCandidatePayload { candidate, sdp_m_line_index }) {
             error!("Failed to queue ICE candidate: {}", e);
         }
-
         None
     });
+    rx
+}
 
-    // Process ICE candidates bidirectionally
-    // We use a short timeout-based loop for the MVP
-    let mut rounds = 0;
-    loop {
-        tokio::select! {
-            // Send local ICE candidates
-            Some(local_ice) = ice_rx.recv() => {
-                channel
-                    .send(&SignalingMessage::IceCandidate(local_ice))
-                    .await?;
-            }
-            // Give some time for ICE gathering, then break
-            _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {
-                rounds += 1;
-                if rounds >= 3 {
-                    info!("ICE exchange complete after {} rounds", rounds);
-                    break;
-                }
-            }
+/// Run WebRTC signaling as the host (offerer).
+///
+/// Returns the stream of local ICE candidates; the caller must keep forwarding
+/// them with `SignalingMessage::IceCandidate` and feed incoming remote
+/// candidates to [`apply_ice_candidate`] for as long as the session lives.
+pub async fn negotiate_as_host(
+    channel: &mut SignalingChannel,
+    webrtcbin: &gstreamer::Element,
+) -> Result<LocalIce> {
+    info!("Starting WebRTC negotiation as host (offerer)");
+    let ice_rx = watch_local_ice(webrtcbin);
+
+    let offer = create_offer(webrtcbin).await?;
+    // Without set-local-description webrtcbin never starts ICE/DTLS.
+    webrtcbin.emit_by_name::<()>("set-local-description", &[&offer, &None::<gstreamer::Promise>]);
+
+    channel
+        .send(&SignalingMessage::SdpOffer(SdpPayload {
+            sdp_type: "offer".into(),
+            sdp: offer.sdp().to_string(),
+        }))
+        .await
+        .context("Failed to send SDP offer")?;
+    info!("Sent SDP offer, waiting for answer...");
+
+    let answer_sdp = loop {
+        match channel.recv().await? {
+            SignalingMessage::SdpAnswer(payload) => break payload.sdp,
+            SignalingMessage::IceCandidate(ice) => apply_ice_candidate(webrtcbin, &ice)?,
+            other => debug!("Ignoring message during negotiation: {:?}", other),
         }
-    }
+    };
+    apply_answer(webrtcbin, &answer_sdp)?;
+    info!("Applied remote SDP answer");
 
-    Ok(())
+    Ok(ice_rx)
+}
+
+/// Run WebRTC signaling as the client (answerer). See [`negotiate_as_host`].
+pub async fn negotiate_as_client(
+    channel: &mut SignalingChannel,
+    webrtcbin: &gstreamer::Element,
+) -> Result<LocalIce> {
+    info!("Starting WebRTC negotiation as client (answerer)");
+    let ice_rx = watch_local_ice(webrtcbin);
+
+    let offer_sdp = loop {
+        match channel.recv().await? {
+            SignalingMessage::SdpOffer(payload) => break payload.sdp,
+            other => debug!("Ignoring message while waiting for offer: {:?}", other),
+        }
+    };
+    apply_offer(webrtcbin, &offer_sdp)?;
+    info!("Applied remote SDP offer");
+
+    let answer = create_answer(webrtcbin).await?;
+    webrtcbin.emit_by_name::<()>("set-local-description", &[&answer, &None::<gstreamer::Promise>]);
+
+    channel
+        .send(&SignalingMessage::SdpAnswer(SdpPayload {
+            sdp_type: "answer".into(),
+            sdp: answer.sdp().to_string(),
+        }))
+        .await
+        .context("Failed to send SDP answer")?;
+    info!("Sent SDP answer");
+
+    Ok(ice_rx)
 }
 
 /// Create an SDP offer from webrtcbin.
@@ -268,7 +202,7 @@ fn apply_answer(webrtcbin: &gstreamer::Element, sdp_str: &str) -> Result<()> {
 }
 
 /// Apply a remote ICE candidate to webrtcbin.
-fn apply_ice_candidate(
+pub fn apply_ice_candidate(
     webrtcbin: &gstreamer::Element,
     ice: &IceCandidatePayload,
 ) -> Result<()> {

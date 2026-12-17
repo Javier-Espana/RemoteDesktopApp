@@ -16,6 +16,8 @@ pub struct SignalingChannel {
     reader: BufReader<tokio::io::ReadHalf<TcpStream>>,
     writer: BufWriter<tokio::io::WriteHalf<TcpStream>>,
     peer_addr: SocketAddr,
+    /// Partially-read line, kept across cancelled `recv()` calls (select! safety).
+    partial: Vec<u8>,
 }
 
 impl SignalingChannel {
@@ -26,6 +28,7 @@ impl SignalingChannel {
             reader: BufReader::new(read_half),
             writer: BufWriter::new(write_half),
             peer_addr,
+            partial: Vec::new(),
         }
     }
 
@@ -46,19 +49,25 @@ impl SignalingChannel {
     }
 
     /// Receive the next signaling message.
+    ///
+    /// Cancellation safe: bytes already read stay in `self.partial` and the next
+    /// call continues the same line.
     pub async fn recv(&mut self) -> Result<SignalingMessage> {
-        let mut line = String::new();
-        let bytes_read = self
+        let n = self
             .reader
-            .read_line(&mut line)
+            .read_until(b'\n', &mut self.partial)
             .await
             .context("Failed to read from signaling channel")?;
 
-        if bytes_read == 0 {
+        if n == 0 && self.partial.is_empty() {
             bail!("Signaling channel closed by peer");
         }
+        if self.partial.last() != Some(&b'\n') {
+            bail!("Signaling channel closed by peer mid-message");
+        }
 
-        serde_json::from_str(line.trim())
+        let line = std::mem::take(&mut self.partial);
+        serde_json::from_slice(line.trim_ascii())
             .context("Failed to deserialize signaling message")
     }
 

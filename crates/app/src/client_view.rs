@@ -402,11 +402,14 @@ impl ClientView {
                         }
 
                         // WebRTC signaling
-                        if let Err(e) = negotiate_as_client(&mut channel, pipeline.webrtcbin()).await {
-                            status.set_label(&format!("WebRTC negotiation error: {}", e));
-                            let _ = pipeline.stop();
-                            return;
-                        }
+                        let mut ice_rx = match negotiate_as_client(&mut channel, pipeline.webrtcbin()).await {
+                            Ok(rx) => rx,
+                            Err(e) => {
+                                status.set_label(&format!("WebRTC negotiation error: {}", e));
+                                let _ = pipeline.stop();
+                                return;
+                            }
+                        };
 
                         is_conn_inner.store(true, Ordering::SeqCst);
                         stack_inner.set_visible_child_name("stream");
@@ -416,6 +419,9 @@ impl ClientView {
                         let mut rx_guard = input_rx_inner.lock().await;
                         while is_conn_inner.load(Ordering::SeqCst) {
                             tokio::select! {
+                                Some(local) = ice_rx.recv() => {
+                                    let _ = channel.send(&screenextend_common::protocol::SignalingMessage::IceCandidate(local)).await;
+                                }
                                 Some(input_ev) = rx_guard.recv() => {
                                     let _ = channel.send(&screenextend_common::protocol::SignalingMessage::Input(input_ev)).await;
                                 }
@@ -426,6 +432,10 @@ impl ClientView {
                                         )) => {
                                             info!("Host disconnected");
                                             break;
+                                        }
+                                        Ok(screenextend_common::protocol::SignalingMessage::IceCandidate(ice)) => {
+                                            let _ = screenextend_streaming::signaling::apply_ice_candidate(
+                                                pipeline.webrtcbin(), &ice);
                                         }
                                         Ok(_) => {}
                                         Err(e) => {

@@ -287,16 +287,32 @@ impl HostView {
             pipeline.create_input_data_channel()?;
             pipeline.start()?;
 
-            if let Err(e) = negotiate_as_host(&mut channel, pipeline.webrtcbin()).await {
-                warn!("WebRTC negotiation failed: {:#}", e);
-                let _ = pipeline.stop();
-                continue;
-            }
+            let mut ice_rx = match negotiate_as_host(&mut channel, pipeline.webrtcbin()).await {
+                Ok(rx) => rx,
+                Err(e) => {
+                    warn!("WebRTC negotiation failed: {:#}", e);
+                    let _ = pipeline.stop();
+                    continue;
+                }
+            };
 
             while running_flag.load(Ordering::SeqCst) {
                 tokio::select! {
+                    Some(local) = ice_rx.recv() => {
+                        if let Err(e) = channel
+                            .send(&screenextend_common::protocol::SignalingMessage::IceCandidate(local))
+                            .await
+                        {
+                            warn!("Failed to send ICE candidate: {}", e);
+                            break;
+                        }
+                    }
                     msg = channel.recv() => {
                         match msg {
+                            Ok(screenextend_common::protocol::SignalingMessage::IceCandidate(ice)) => {
+                                let _ = screenextend_streaming::signaling::apply_ice_candidate(
+                                    pipeline.webrtcbin(), &ice);
+                            }
                             Ok(screenextend_common::protocol::SignalingMessage::Input(input_ev)) => {
                                 if let Some(p) = portal.as_ref() {
                                     if let Err(e) = p.inject(&input_ev).await {
