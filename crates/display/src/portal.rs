@@ -111,13 +111,14 @@ impl PortalSession {
                 self.rd.notify_pointer_motion(s, *dx, *dy, Default::default()).await?
             }
             InputEvent::MouseMoveAbsolute { x, y } => {
-                let (w, h) = (self.size.0 as f64, self.size.1 as f64);
+                // Valid positions are 0..size-1; exactly `size` is rejected as invalid.
+                let (w, h) = ((self.size.0 - 1).max(1) as f64, (self.size.1 - 1).max(1) as f64);
                 self.rd
                     .notify_pointer_motion_absolute(
                         s,
                         self.stream_id,
-                        x.clamp(0.0, 1.0) * w,
-                        y.clamp(0.0, 1.0) * h,
+                        (x.clamp(0.0, 1.0) * w).floor().min(w),
+                        (y.clamp(0.0, 1.0) * h).floor().min(h),
                         Default::default(),
                     )
                     .await?
