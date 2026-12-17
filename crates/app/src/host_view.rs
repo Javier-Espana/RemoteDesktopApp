@@ -11,6 +11,7 @@ use screenextend_common::protocol::DEFAULT_SIGNALING_PORT;
 use screenextend_discovery::handshake::HandshakeServer;
 use screenextend_discovery::mdns::DiscoveryService;
 use screenextend_display::create_display_backend;
+use screenextend_display::portal::PortalSession;
 use screenextend_input::InputInjector;
 use screenextend_streaming::host_pipeline::HostPipeline;
 use screenextend_streaming::signaling::negotiate_as_host;
@@ -217,81 +218,125 @@ impl HostView {
         let mut discovery = DiscoveryService::new(&config.hostname, port, event_tx)?;
         discovery.register(port, true)?;
 
-        // Prepare virtual display backend
+        // Capture + input backend. On Wayland one portal session gives a real
+        // virtual monitor, its PipeWire stream and input injection.
         let session = SessionType::detect();
-        let mut display = create_display_backend(session)?;
-        display.create(config.resolution.width, config.resolution.height)?;
-        let (vx, vy, vw, vh) = display.capture_region();
+        let mut portal: Option<PortalSession> = None;
+        let mut display = None;
+        let (vx, vy, vw, vh);
+        if session == SessionType::Wayland {
+            status_label.set_label("Waiting for screen-sharing approval...");
+            let p = PortalSession::start().await?;
+            let (w, h) = p.size();
+            (vx, vy, vw, vh) = (0, 0, w, h);
+            portal = Some(p);
+        } else {
+            let mut d = create_display_backend(session)?;
+            d.create(config.resolution.width, config.resolution.height)?;
+            (vx, vy, vw, vh) = d.capture_region();
+            display = Some(d);
+        }
 
-        // Accept connection from client
-        let mut channel = server.accept().await?;
-        status_label.set_label("Client connected! Streaming...");
-        info!("Client connected successfully");
-
-        // Initialize uinput injector for incoming input
-        let mut injector = match InputInjector::new(vw, vh) {
-            Ok(inj) => Some(inj),
-            Err(e) => {
-                warn!("Could not create uinput device: {}. Input forwarding disabled.", e);
-                None
+        // uinput injector (X11 only; Wayland uses the portal)
+        let mut injector = if portal.is_none() {
+            match InputInjector::new(vw, vh) {
+                Ok(inj) => Some(inj),
+                Err(e) => {
+                    warn!("Could not create uinput device: {}. Input forwarding disabled.", e);
+                    None
+                }
             }
+        } else {
+            None
         };
 
-        // Create GStreamer pipeline with hardware encoder detection and Wayland/X11 source
-        let use_pipewire = session == SessionType::Wayland;
-        let pipeline = HostPipeline::new(
-            vx,
-            vy,
-            vw,
-            vh,
-            config.framerate,
-            config.video_bitrate_kbps,
-            use_pipewire,
-        )?;
+        status_label.set_label("Broadcasting & Listening...");
 
-        status_label.set_label(&format!("Streaming ({:?})", pipeline.encoder()));
-        pipeline.create_input_data_channel()?;
-        pipeline.start()?;
-
-        // Perform WebRTC signaling
-        negotiate_as_host(&mut channel, pipeline.webrtcbin()).await?;
-
-        // Process signaling and input events while running
+        // Serve clients one after another until the user stops sharing.
         while running_flag.load(Ordering::SeqCst) {
-            tokio::select! {
-                msg = channel.recv() => {
-                    match msg {
-                        Ok(screenextend_common::protocol::SignalingMessage::Input(input_ev)) => {
-                            if let Some(ref mut inj) = injector {
-                                if let Err(e) = inj.inject(&input_ev) {
-                                    warn!("Error injecting input event: {}", e);
+            let accepted = tokio::select! {
+                r = server.accept() => Some(r),
+                _ = tokio::time::sleep(tokio::time::Duration::from_millis(300)) => None,
+            };
+            let mut channel = match accepted {
+                None => continue,
+                Some(Ok(c)) => c,
+                Some(Err(e)) => {
+                    warn!("Client handshake failed: {:#}", e);
+                    continue;
+                }
+            };
+            status_label.set_label("Client connected! Streaming...");
+            info!("Client connected successfully");
+
+            let pw_props = portal.as_ref().map(|p| p.pipewiresrc_props());
+            let pipeline = match HostPipeline::new(
+                vx, vy, vw, vh,
+                config.framerate,
+                config.video_bitrate_kbps,
+                pw_props.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("Pipeline creation failed: {:#}", e);
+                    status_label.set_label(&format!("Error: {:#}", e));
+                    continue;
+                }
+            };
+            status_label.set_label(&format!("Streaming ({:?})", pipeline.encoder()));
+            pipeline.create_input_data_channel()?;
+            pipeline.start()?;
+
+            if let Err(e) = negotiate_as_host(&mut channel, pipeline.webrtcbin()).await {
+                warn!("WebRTC negotiation failed: {:#}", e);
+                let _ = pipeline.stop();
+                continue;
+            }
+
+            while running_flag.load(Ordering::SeqCst) {
+                tokio::select! {
+                    msg = channel.recv() => {
+                        match msg {
+                            Ok(screenextend_common::protocol::SignalingMessage::Input(input_ev)) => {
+                                if let Some(p) = portal.as_ref() {
+                                    if let Err(e) = p.inject(&input_ev).await {
+                                        warn!("Error injecting input event: {}", e);
+                                    }
+                                } else if let Some(ref mut inj) = injector {
+                                    if let Err(e) = inj.inject(&input_ev) {
+                                        warn!("Error injecting input event: {}", e);
+                                    }
                                 }
                             }
-                        }
-                        Ok(screenextend_common::protocol::SignalingMessage::SessionControl(
-                            screenextend_common::protocol::SessionControlPayload::Disconnect
-                        )) => {
-                            info!("Client requested disconnect");
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            warn!("Signaling connection lost: {}", e);
-                            break;
+                            Ok(screenextend_common::protocol::SignalingMessage::SessionControl(
+                                screenextend_common::protocol::SessionControlPayload::Disconnect
+                            )) => {
+                                info!("Client requested disconnect");
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!("Signaling connection lost: {}", e);
+                                break;
+                            }
                         }
                     }
+                    _ = tokio::time::sleep(tokio::time::Duration::from_millis(200)) => {}
                 }
-                _ = tokio::time::sleep(tokio::time::Duration::from_millis(10)) => {}
             }
+
+            let _ = pipeline.stop();
+            status_label.set_label("Broadcasting & Listening...");
         }
 
-        pipeline.stop()?;
-        display.destroy()?;
+        if let Some(p) = portal.take() {
+            p.close().await;
+        }
+        if let Some(mut d) = display.take() {
+            d.destroy()?;
+        }
         let _ = discovery.shutdown();
-
-        if let Some(_inj) = injector.take() {
-            info!("Uinput device cleaned up");
-        }
+        drop(injector);
 
         status_label.set_label("Stopped");
         pin_label.set_label("----");

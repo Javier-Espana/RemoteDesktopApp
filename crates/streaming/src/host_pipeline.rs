@@ -163,7 +163,7 @@ impl HostPipeline {
         height: u32,
         framerate: u32,
         bitrate_kbps: u32,
-        use_pipewire: bool,
+        pipewire_props: Option<&str>,
     ) -> Result<Self> {
         gstreamer::init().context("Failed to initialize GStreamer")?;
 
@@ -173,10 +173,10 @@ impl HostPipeline {
         let encoder = H264Encoder::detect_best();
         let encoder_str = encoder.to_pipeline_str(bitrate_kbps, framerate);
 
-        let video_src = if use_pipewire {
+        let video_src = if let Some(props) = pipewire_props {
             format!(
-                "pipewiresrc do-timestamp=true keepalive-time=1000 \
-                 ! video/x-raw,framerate={framerate}/1"
+                "pipewiresrc {props} do-timestamp=true keepalive-time=1000 \
+                 ! videorate ! video/x-raw,framerate={framerate}/1"
             )
         } else {
             format!(

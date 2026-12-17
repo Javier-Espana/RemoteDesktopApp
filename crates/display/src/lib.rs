@@ -5,6 +5,7 @@
 
 pub mod x11;
 pub mod wayland;
+pub mod portal;
 
 use screenextend_common::config::SessionType;
 use anyhow::{bail, Result};
