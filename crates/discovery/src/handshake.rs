@@ -18,17 +18,22 @@ pub struct SignalingChannel {
     peer_addr: SocketAddr,
     /// Partially-read line, kept across cancelled `recv()` calls (select! safety).
     partial: Vec<u8>,
+    local_addr: Option<SocketAddr>,
 }
 
 impl SignalingChannel {
     /// Create a new signaling channel from a connected TcpStream.
     fn new(stream: TcpStream, peer_addr: SocketAddr) -> Self {
+        // Input events are tiny; do not let Nagle hold them back.
+        let _ = stream.set_nodelay(true);
+        let local_addr = stream.local_addr().ok();
         let (read_half, write_half) = tokio::io::split(stream);
         Self {
             reader: BufReader::new(read_half),
             writer: BufWriter::new(write_half),
             peer_addr,
             partial: Vec::new(),
+            local_addr,
         }
     }
 
@@ -72,6 +77,11 @@ impl SignalingChannel {
     }
 
     /// Get the peer's address.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
+    }
+
+    /// Address of the other side.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
     }
@@ -86,12 +96,17 @@ pub struct HandshakeServer {
 impl HandshakeServer {
     /// Create a new handshake server bound to the given port.
     pub async fn new(port: u16) -> Result<Self> {
+        Self::with_pin(port, None).await
+    }
+
+    /// Like [`new`](Self::new) but with a caller-chosen PIN (non-interactive use).
+    pub async fn with_pin(port: u16, pin: Option<String>) -> Result<Self> {
         let listener = TcpListener::bind(format!("0.0.0.0:{}", port))
             .await
             .context(format!("Failed to bind signaling server on port {}", port))?;
 
         // Generate random 4-digit PIN
-        let pin = format!("{:04}", rand::random_range(0..10000u32));
+        let pin = pin.unwrap_or_else(|| format!("{:04}", rand::random_range(0..10000u32)));
 
         info!("Handshake server listening on port {}", port);
         info!("PIN: {}", pin);

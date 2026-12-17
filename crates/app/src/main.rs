@@ -4,23 +4,30 @@
 
 mod application;
 mod client_view;
+mod cli;
 mod host_view;
+mod session;
 mod widgets;
 
 use application::ScreenExtendApp;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 fn main() -> gtk4::glib::ExitCode {
-    // Initialize tracing
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let headless = args.first().map(|a| cli::COMMANDS.contains(&a.as_str())).unwrap_or(false);
+    // Initialize tracing (terse in headless mode: stdout carries the results)
+    let default_filter = if headless { "screenextend=warn,warn" } else { "screenextend=debug,info" };
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "screenextend=debug,info".into()),
+                .unwrap_or_else(|_| default_filter.into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    tracing::info!("Starting ScreenExtend application");
+    if !headless {
+        tracing::info!("Starting ScreenExtend application");
+    }
 
     // Initialize GStreamer before GUI loop
     if let Err(e) = gstreamer::init() {
@@ -37,6 +44,12 @@ fn main() -> gtk4::glib::ExitCode {
         .expect("Failed to create Tokio runtime");
 
     let _guard = rt.enter();
+
+    if headless {
+        let exit = cli::run(args);
+        rt.shutdown_background();
+        return exit;
+    }
 
     let app = ScreenExtendApp::new();
     let exit = app.run();

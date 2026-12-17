@@ -3,13 +3,16 @@
 //! Bridges the discovery handshake channel with GStreamer's webrtcbin
 //! element for SDP offer/answer and ICE candidate exchange.
 
+use crate::tunnel::{PendingTunnel, Tunnel};
+use std::net::SocketAddr;
+use std::time::Duration;
 use anyhow::{Context, Result};
 use gstreamer::prelude::*;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 use screenextend_common::protocol::*;
 use screenextend_discovery::handshake::SignalingChannel;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// Receiver of locally gathered ICE candidates, to be forwarded to the peer.
 pub type LocalIce = tokio::sync::mpsc::Receiver<IceCandidatePayload>;
@@ -37,9 +40,21 @@ fn watch_local_ice(webrtcbin: &gstreamer::Element) -> LocalIce {
 pub async fn negotiate_as_host(
     channel: &mut SignalingChannel,
     webrtcbin: &gstreamer::Element,
-) -> Result<LocalIce> {
+) -> Result<(LocalIce, Option<Tunnel>)> {
     info!("Starting WebRTC negotiation as host (offerer)");
     let ice_rx = watch_local_ice(webrtcbin);
+
+    let tunnel = match offer_tunnel(channel).await {
+        Ok(t) => {
+            // Nothing gets lost inside TCP; NACK timers would only misfire.
+            set_nack(webrtcbin, false);
+            Some(t)
+        }
+        Err(e) => {
+            warn!("Media over TCP unavailable, using UDP: {:#}", e);
+            None
+        }
+    };
 
     let offer = create_offer(webrtcbin).await?;
     // Without set-local-description webrtcbin never starts ICE/DTLS.
@@ -64,19 +79,27 @@ pub async fn negotiate_as_host(
     apply_answer(webrtcbin, &answer_sdp)?;
     info!("Applied remote SDP answer");
 
-    Ok(ice_rx)
+    Ok(finish(webrtcbin, ice_rx, tunnel))
 }
 
 /// Run WebRTC signaling as the client (answerer). See [`negotiate_as_host`].
 pub async fn negotiate_as_client(
     channel: &mut SignalingChannel,
     webrtcbin: &gstreamer::Element,
-) -> Result<LocalIce> {
+) -> Result<(LocalIce, Option<Tunnel>)> {
     info!("Starting WebRTC negotiation as client (answerer)");
     let ice_rx = watch_local_ice(webrtcbin);
 
+    let mut tunnel = None;
     let offer_sdp = loop {
         match channel.recv().await? {
+            SignalingMessage::MediaTcp { port, token } => {
+                let addr = SocketAddr::new(channel.peer_addr().ip(), port);
+                match Tunnel::connect(addr, &token).await {
+                    Ok(t) => tunnel = Some(t),
+                    Err(e) => warn!("Media over TCP failed: {:#}", e),
+                }
+            }
             SignalingMessage::SdpOffer(payload) => break payload.sdp,
             other => debug!("Ignoring message while waiting for offer: {:?}", other),
         }
@@ -96,7 +119,41 @@ pub async fn negotiate_as_client(
         .context("Failed to send SDP answer")?;
     info!("Sent SDP answer");
 
-    Ok(ice_rx)
+    Ok(finish(webrtcbin, ice_rx, tunnel))
+}
+
+/// Offer the client a TCP media connection and wait for it.
+async fn offer_tunnel(channel: &mut SignalingChannel) -> Result<Tunnel> {
+    let local = channel.local_addr().context("unknown local address")?;
+    let pending = PendingTunnel::listen(local).await?;
+    let msg = SignalingMessage::MediaTcp { port: pending.port, token: pending.token.clone() };
+    channel.send(&msg).await?;
+    pending.accept(Duration::from_secs(3)).await
+}
+
+/// With a tunnel, its relay is the only remote candidate and the local ones
+/// must not reach the peer: they would let ICE pick the direct UDP path.
+fn finish(
+    webrtcbin: &gstreamer::Element,
+    mut ice_rx: LocalIce,
+    tunnel: Option<Tunnel>,
+) -> (LocalIce, Option<Tunnel>) {
+    let Some(tunnel) = tunnel else { return (ice_rx, None) };
+    webrtcbin.emit_by_name::<()>("add-ice-candidate", &[&0u32, &tunnel.candidate()]);
+    tokio::spawn(async move { while ice_rx.recv().await.is_some() {} });
+    let (_, closed) = tokio::sync::mpsc::channel(1);
+    (closed, Some(tunnel))
+}
+
+/// Enable or disable packet retransmission on every transceiver.
+pub(crate) fn set_nack(webrtcbin: &gstreamer::Element, on: bool) {
+    for i in 0..2i32 {
+        if let Some(t) = webrtcbin
+            .emit_by_name::<Option<gstreamer::glib::Object>>("get-transceiver", &[&i])
+        {
+            t.set_property("do-nack", on);
+        }
+    }
 }
 
 /// Create an SDP offer from webrtcbin.

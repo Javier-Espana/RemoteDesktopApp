@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+libc.workspace = true
+rand.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -17,3 +19,7 @@ gstreamer-webrtc.workspace = true
 gstreamer-sdp.workspace = true
 screenextend-common.workspace = true
 screenextend-discovery.workspace = true
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

@@ -3,7 +3,7 @@
 //! Pipeline architecture:
 //! ```text
 //! webrtcbin → (pad-added) → rtph264depay → avdec_h264 → videoconvert → appsink
-//! webrtcbin → (pad-added) → rtpopusdepay → opusdec → audioconvert → autoaudiosink
+//! webrtcbin → (pad-added) → rtpopusdepay → opusdec → audioconvert → queue → pulsesink
 //! ```
 //!
 //! The appsink provides decoded video frames to the GTK4 rendering widget.
@@ -11,8 +11,15 @@
 use anyhow::{Context, Result};
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
+
+/// Audio kept in reserve to play through short network stalls.
+const AUDIO_CUSHION: Duration = Duration::from_millis(200);
+/// Most audio allowed to wait; beyond it the oldest is dropped.
+const AUDIO_MAX_DELAY: Duration = Duration::from_millis(350);
 
 /// Callback type for receiving decoded video frames.
 pub type FrameCallback = Arc<Mutex<Option<Box<dyn Fn(gstreamer::Sample) + Send + 'static>>>>;
@@ -22,6 +29,7 @@ pub struct ClientPipeline {
     pipeline: gstreamer::Pipeline,
     webrtcbin: gstreamer::Element,
     frame_callback: FrameCallback,
+    tunnelled: Arc<AtomicBool>,
     _bus_watch: gstreamer::bus::BusWatchGuard,
 }
 
@@ -37,10 +45,41 @@ impl ClientPipeline {
             .name("recvbin")
             .property_from_str("bundle-policy", "max-bundle")
             .property_from_str("stun-server", "")
+            // Jitter buffer (default 200 ms): keep interaction responsive.
+            .property("latency", 60u32)
             .build()
             .context("Failed to create webrtcbin element")?;
 
         pipeline.add(&webrtcbin).context("Failed to add webrtcbin to pipeline")?;
+
+        // Inside a TCP tunnel packets can be late but never lost: waiting is right,
+        // giving up on them would break every following frame.
+        let tunnelled = Arc::new(AtomicBool::new(false));
+        if let Some(rtpbin) = webrtcbin
+            .downcast_ref::<gstreamer::Bin>()
+            .and_then(|b| b.by_name("rtpbin"))
+        {
+            let tunnelled = Arc::clone(&tunnelled);
+            rtpbin.connect("new-jitterbuffer", false, move |args| {
+                if tunnelled.load(Ordering::Relaxed) {
+                    if let Ok(jb) = args[1].get::<gstreamer::Element>() {
+                        jb.set_property("do-lost", false);
+                        jb.set_property("do-retransmission", false);
+                        jb.set_property("drop-on-latency", false);
+                    }
+                }
+                None
+            });
+        } else {
+            warn!("rtpbin not found inside webrtcbin");
+        }
+
+        webrtcbin.connect("on-new-transceiver", false, |args| {
+            if let Ok(t) = args[1].get::<gstreamer::glib::Object>() {
+                t.set_property("do-nack", true);
+            }
+            None
+        });
 
         let frame_callback: FrameCallback = Arc::new(Mutex::new(None));
 
@@ -117,6 +156,7 @@ impl ClientPipeline {
             pipeline,
             webrtcbin,
             frame_callback,
+            tunnelled,
             _bus_watch: bus_watch,
         })
     }
@@ -128,10 +168,15 @@ impl ClientPipeline {
         frame_callback: &FrameCallback,
     ) -> Result<()> {
         let depay = gstreamer::ElementFactory::make("rtph264depay")
+            // Keyframes are rare: ask for one when packets are lost.
+            .property("request-keyframe", true)
+            // Better a short freeze than grey blocks.
+            .property("wait-for-keyframe", true)
             .build()
             .context("Failed to create rtph264depay")?;
 
         let decoder = gstreamer::ElementFactory::make("avdec_h264")
+            .property("output-corrupt", false)
             .build()
             .context("Failed to create avdec_h264")?;
 
@@ -168,7 +213,13 @@ impl ClientPipeline {
         );
 
         pipeline.add_many([&depay, &decoder, &convert, appsink.upcast_ref()])?;
-        gstreamer::Element::link_many([&depay, &decoder, &convert, appsink.upcast_ref()])?;
+        // `wait-for-keyframe` only works on whole access units.
+        let access_units = gstreamer::Caps::builder("video/x-h264")
+            .field("stream-format", "byte-stream")
+            .field("alignment", "au")
+            .build();
+        depay.link_filtered(&decoder, &access_units)?;
+        gstreamer::Element::link_many([&decoder, &convert, appsink.upcast_ref()])?;
 
         depay.sync_state_with_parent()?;
         decoder.sync_state_with_parent()?;
@@ -181,6 +232,7 @@ impl ClientPipeline {
         pad.link(&sink_pad)
             .context("Failed to link webrtcbin pad to depay")?;
 
+        crate::trace_flow(pipeline, &["rtph264depay", "avdec_h264"]);
         info!("Video decoder chain linked successfully");
         Ok(())
     }
@@ -202,13 +254,37 @@ impl ClientPipeline {
             .build()
             .context("Failed to create audioconvert")?;
 
-        let sink = gstreamer::ElementFactory::make("autoaudiosink")
+        // Wi-Fi stalls deliver audio late, in bursts. Play it in arrival order
+        // from a small cushion, and drop the oldest audio when the burst leaves
+        // more than AUDIO_MAX_DELAY: a clocked sink would fall further behind
+        // with every stall instead.
+        let cushion = gstreamer::ElementFactory::make("queue")
+            .property("max-size-time", AUDIO_MAX_DELAY.as_nanos() as u64)
+            .property("max-size-buffers", 0u32)
+            .property("max-size-bytes", 0u32)
+            .property_from_str("leaky", "downstream")
             .build()
-            .context("Failed to create autoaudiosink")?;
+            .context("Failed to create audio queue")?;
+        // Holding back the first buffer lets the cushion fill up.
+        cushion
+            .static_pad("src")
+            .context("No src pad on audio queue")?
+            .add_probe(gstreamer::PadProbeType::BUFFER, |_, _| {
+                std::thread::sleep(AUDIO_CUSHION);
+                gstreamer::PadProbeReturn::Remove
+            });
 
-        pipeline.add_many([&depay, &decoder, &convert, &sink])?;
-        gstreamer::Element::link_many([&depay, &decoder, &convert, &sink])?;
+        let sink = gstreamer::ElementFactory::make("pulsesink")
+            .property("buffer-time", 60_000i64)
+            .build()
+            .or_else(|_| gstreamer::ElementFactory::make("autoaudiosink").build())
+            .context("Failed to create audio sink")?;
+        sink.set_property("sync", false);
 
+        pipeline.add_many([&depay, &decoder, &convert, &cushion, &sink])?;
+        gstreamer::Element::link_many([&depay, &decoder, &convert, &cushion, &sink])?;
+
+        cushion.sync_state_with_parent()?;
         depay.sync_state_with_parent()?;
         decoder.sync_state_with_parent()?;
         convert.sync_state_with_parent()?;
@@ -222,6 +298,11 @@ impl ClientPipeline {
 
         info!("Audio decoder chain linked successfully");
         Ok(())
+    }
+
+    /// Media arrives through a TCP tunnel.
+    pub fn use_tunnel(&self) {
+        self.tunnelled.store(true, Ordering::Relaxed);
     }
 
     /// Get a reference to the webrtcbin element (for signaling).

@@ -25,6 +25,8 @@ pub enum SignalingMessage {
     SessionControl(SessionControlPayload),
     /// Input event forwarded from client to host.
     Input(InputEvent),
+    /// Host offers a TCP connection for media; the client opens it with `token`.
+    MediaTcp { port: u16, token: String },
 }
 
 /// Host capabilities announced during discovery.
