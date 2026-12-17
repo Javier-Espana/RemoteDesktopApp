@@ -37,10 +37,19 @@ impl ClientPipeline {
             .name("recvbin")
             .property_from_str("bundle-policy", "max-bundle")
             .property_from_str("stun-server", "")
+            // Jitter buffer (default 200 ms): keep interaction responsive.
+            .property("latency", 60u32)
             .build()
             .context("Failed to create webrtcbin element")?;
 
         pipeline.add(&webrtcbin).context("Failed to add webrtcbin to pipeline")?;
+
+        webrtcbin.connect("on-new-transceiver", false, |args| {
+            if let Ok(t) = args[1].get::<gstreamer::glib::Object>() {
+                t.set_property("do-nack", true);
+            }
+            None
+        });
 
         let frame_callback: FrameCallback = Arc::new(Mutex::new(None));
 
@@ -128,6 +137,8 @@ impl ClientPipeline {
         frame_callback: &FrameCallback,
     ) -> Result<()> {
         let depay = gstreamer::ElementFactory::make("rtph264depay")
+            // Keyframes are rare: ask for one when packets are lost.
+            .property("request-keyframe", true)
             .build()
             .context("Failed to create rtph264depay")?;
 
@@ -181,6 +192,7 @@ impl ClientPipeline {
         pad.link(&sink_pad)
             .context("Failed to link webrtcbin pad to depay")?;
 
+        crate::trace_flow(pipeline, &["rtph264depay", "avdec_h264"]);
         info!("Video decoder chain linked successfully");
         Ok(())
     }

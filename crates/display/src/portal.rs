@@ -21,7 +21,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{info, trace, warn};
 
 use ashpd::zbus;
 use ashpd::zbus::zvariant::OwnedValue;
@@ -29,18 +29,19 @@ use ashpd::zbus::zvariant::OwnedValue;
 /// Where the virtual monitor sits inside the desktop (logical pixels).
 #[derive(Debug, Clone, Copy)]
 struct Layout {
-    /// Top-left corner of the whole desktop (union of all monitors).
+    /// Left edge of the whole desktop (union of all monitors).
     desk_x: i32,
-    desk_y: i32,
-    /// Top-left corner of the virtual monitor.
+    /// Left edge of the virtual monitor.
     mon_x: i32,
-    mon_y: i32,
+    /// Number of monitors, i.e. how many borders may need crossing.
+    count: usize,
 }
 
 /// Software pointer tracking. Mutter rejects `NotifyPointerMotionAbsolute` on
 /// virtual-monitor streams ("Invalid position" for every coordinate), so the
 /// pointer is driven with relative motion instead. The estimate is calibrated
-/// by slamming the pointer into the desktop's top-left corner (a known point).
+/// by pushing the pointer into the virtual monitor and then into its top-left
+/// corner (a known point).
 struct PointerState {
     est: (f64, f64),
     calibrated: bool,
@@ -78,7 +79,6 @@ async fn read_layout() -> Result<Layout> {
         reply.body().deserialize()?;
 
     let desk_x = logical.iter().map(|l| l.0).min().unwrap_or(0);
-    let desk_y = logical.iter().map(|l| l.1).min().unwrap_or(0);
     // Virtual monitors created through ScreenCast are named "Meta-N"; if several
     // exist (stale sessions) the newest one is the last.
     let virt = logical
@@ -86,7 +86,7 @@ async fn read_layout() -> Result<Layout> {
         .rev()
         .find(|l| l.5.iter().any(|m| m.0.starts_with("Meta-")))
         .ok_or_else(|| anyhow!("Virtual monitor not found in Mutter layout"))?;
-    Ok(Layout { desk_x, desk_y, mon_x: virt.0, mon_y: virt.1 })
+    Ok(Layout { desk_x, mon_x: virt.0, count: logical.len() })
 }
 
 /// A running portal session: virtual monitor + PipeWire stream + input injection.
@@ -96,7 +96,8 @@ pub struct PortalSession {
     _pw_fd: OwnedFd,
     node_id: u32,
     size: (i32, i32),
-    layout: Option<Layout>,
+    /// Read lazily: the monitor only exists once a client consumes the stream.
+    layout: Mutex<Option<Layout>>,
     pointer: Mutex<PointerState>,
 }
 
@@ -113,11 +114,14 @@ impl PortalSession {
             .await
             .context("Failed to create portal session")?;
 
+        // Remember the user's approval so the dialog appears only once.
+        let saved_token = load_token();
         rd.select_devices(
             &session,
             SelectDevicesOptions::default()
                 .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
-                .set_persist_mode(PersistMode::DoNot),
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(saved_token.as_deref()),
         )
         .await?
         .response()?;
@@ -127,6 +131,9 @@ impl PortalSession {
             SelectSourcesOptions::default()
                 .set_sources(SourceType::VIRTUAL)
                 .set_multiple(false)
+                // Known limit (GNOME 50): moving only the cursor produces no new
+                // frame on a virtual monitor; it shows up with the next redraw.
+                // METADATA is no way out: pipewiresrc drops cursor-only buffers.
                 .set_cursor_mode(CursorMode::EMBEDDED),
         )
         .await?
@@ -138,6 +145,10 @@ impl PortalSession {
             .await?
             .response()
             .context("Portal session was cancelled or denied")?;
+
+        if let Some(token) = started.restore_token() {
+            save_token(token);
+        }
 
         let stream = started
             .streams()
@@ -159,29 +170,13 @@ impl PortalSession {
             node_id, size.0, size.1, reported
         );
 
-        // The monitor may take a moment to appear in Mutter's layout.
-        let mut layout = None;
-        for _ in 0..10 {
-            match read_layout().await {
-                Ok(l) => {
-                    layout = Some(l);
-                    break;
-                }
-                Err(e) => {
-                    warn!("Reading monitor layout: {:#}", e);
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
-            }
-        }
-        info!("Virtual monitor layout: {:?}", layout);
-
         Ok(Self {
             rd,
             session,
             _pw_fd: pw_fd,
             node_id,
             size,
-            layout,
+            layout: Mutex::new(None),
             pointer: Mutex::new(PointerState {
                 est: (0.0, 0.0),
                 calibrated: false,
@@ -200,6 +195,27 @@ impl PortalSession {
         (self.size.0.max(1) as u32, self.size.1.max(1) as u32)
     }
 
+    /// Put the pointer on the virtual monitor's top-left corner.
+    ///
+    /// Mutter clamps an escaping pointer to the monitor it is *currently* on, so
+    /// first hop border by border towards the virtual monitor (which Mutter
+    /// places at one end of the row), then push into its corner. Assumes
+    /// monitors laid out in a row with aligned tops.
+    async fn calibrate(&self, layout: Layout) -> Result<()> {
+        const FAR: f64 = 100_000.0;
+        let dir = if layout.mon_x > layout.desk_x { 1.0 } else { -1.0 };
+        let mv = |dx: f64, dy: f64| {
+            self.rd.notify_pointer_motion(&self.session, dx, dy, Default::default())
+        };
+        mv(0.0, -FAR).await?;
+        for _ in 1..layout.count {
+            mv(dir * FAR, 0.0).await?;
+            mv(dir * 2.0, 0.0).await?;
+        }
+        mv(-FAR, -FAR).await?;
+        Ok(())
+    }
+
     /// Inject an event received from the peer. Keycodes are evdev codes;
     /// absolute pointer coordinates are normalized 0..=1.
     pub async fn inject(&self, ev: &InputEvent) -> Result<()> {
@@ -209,14 +225,19 @@ impl PortalSession {
                 self.rd.notify_pointer_motion(s, *dx, *dy, Default::default()).await?
             }
             InputEvent::MouseMoveAbsolute { x, y } => {
-                let Some(layout) = self.layout else {
-                    return Ok(());
-                };
                 let (w, h) = ((self.size.0 - 1).max(1) as f64, (self.size.1 - 1).max(1) as f64);
-                let target = (
-                    (layout.mon_x - layout.desk_x) as f64 + (x.clamp(0.0, 1.0) * w).round(),
-                    (layout.mon_y - layout.desk_y) as f64 + (y.clamp(0.0, 1.0) * h).round(),
-                );
+                let cached = *self.layout.lock().unwrap();
+                let layout = match cached {
+                    Some(l) => l,
+                    None => {
+                        let l = read_layout().await?;
+                        info!("Virtual monitor layout: {:?}", l);
+                        *self.layout.lock().unwrap() = Some(l);
+                        l
+                    }
+                };
+                // Relative to the virtual monitor's own top-left corner.
+                let target = ((x.clamp(0.0, 1.0) * w).round(), (y.clamp(0.0, 1.0) * h).round());
                 let (recalibrate, from) = {
                     let st = self.pointer.lock().unwrap();
                     (
@@ -225,14 +246,12 @@ impl PortalSession {
                     )
                 };
                 let from = if recalibrate {
-                    // Slam into the desktop's top-left corner: a known position.
-                    self.rd
-                        .notify_pointer_motion(s, -100_000.0, -100_000.0, Default::default())
-                        .await?;
+                    self.calibrate(layout).await?;
                     (0.0, 0.0)
                 } else {
                     from
                 };
+                trace!("flow inject target={:?} recalibrate={}", target, recalibrate);
                 let (dx, dy) = (target.0 - from.0, target.1 - from.1);
                 if dx != 0.0 || dy != 0.0 {
                     self.rd.notify_pointer_motion(s, dx, dy, Default::default()).await?;
@@ -280,6 +299,30 @@ impl PortalSession {
     pub async fn close(&self) {
         if let Err(e) = self.session.close().await {
             warn!("Failed to close portal session: {}", e);
+        }
+    }
+}
+
+fn token_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(base.join("screenextend").join("portal_token"))
+}
+
+fn load_token() -> Option<String> {
+    let t = std::fs::read_to_string(token_path()?).ok()?;
+    let t = t.trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+fn save_token(token: &str) {
+    if let Some(path) = token_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&path, token) {
+            warn!("Could not save portal restore token: {}", e);
         }
     }
 }

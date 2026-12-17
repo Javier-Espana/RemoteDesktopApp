@@ -13,7 +13,7 @@ use screenextend_discovery::mdns::DiscoveryService;
 use screenextend_display::create_display_backend;
 use screenextend_display::portal::PortalSession;
 use screenextend_input::InputInjector;
-use screenextend_streaming::host_pipeline::HostPipeline;
+use screenextend_streaming::host_pipeline::{BitrateController, HostPipeline, NetworkStats};
 use screenextend_streaming::signaling::negotiate_as_host;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -180,10 +180,13 @@ impl HostView {
 
                 // Launch background async task for mDNS, Handshake, Display and WebRTC
                 glib::MainContext::default().spawn_local(async move {
+                    let (sl, pl) = (status_clone.clone(), pin_clone.clone());
                     if let Err(e) = Self::run_host_service(
                         running_flag.clone(),
-                        status_clone.clone(),
-                        pin_clone.clone(),
+                        move |t| sl.set_label(t),
+                        move |t| pl.set_label(t),
+                        None,
+                        AppConfig::default(),
                     )
                     .await
                     {
@@ -199,22 +202,25 @@ impl HostView {
         });
     }
 
-    async fn run_host_service(
+    /// Host service. UI-agnostic: status text and PIN are reported through
+    /// callbacks so the same code serves the GUI and the headless CLI.
+    pub(crate) async fn run_host_service(
         running_flag: Arc<AtomicBool>,
-        status_label: gtk4::Label,
-        pin_label: gtk4::Label,
+        set_status: impl Fn(&str),
+        set_pin: impl Fn(&str),
+        fixed_pin: Option<String>,
+        config: AppConfig,
     ) -> anyhow::Result<()> {
         let port = DEFAULT_SIGNALING_PORT;
-        let server = HandshakeServer::new(port).await?;
+        let server = HandshakeServer::with_pin(port, fixed_pin).await?;
         let pin = server.pin().to_string();
 
-        pin_label.set_label(&pin);
-        status_label.set_label("Broadcasting & Listening...");
+        set_pin(&pin);
+        set_status("Broadcasting & Listening...");
         info!("Host service listening on port {} with PIN {}", port, pin);
 
         // Start mDNS registration
         let (event_tx, _event_rx) = mpsc::channel(10);
-        let config = AppConfig::default();
         let mut discovery = DiscoveryService::new(&config.hostname, port, event_tx)?;
         discovery.register(port, true)?;
 
@@ -225,7 +231,7 @@ impl HostView {
         let mut display = None;
         let (vx, vy, vw, vh);
         if session == SessionType::Wayland {
-            status_label.set_label("Waiting for screen-sharing approval...");
+            set_status("Waiting for screen-sharing approval...");
             let p = PortalSession::start(config.resolution.width, config.resolution.height).await?;
             let (w, h) = p.size();
             (vx, vy, vw, vh) = (0, 0, w, h);
@@ -250,7 +256,7 @@ impl HostView {
             None
         };
 
-        status_label.set_label("Broadcasting & Listening...");
+        set_status("Broadcasting & Listening...");
 
         // Serve clients one after another until the user stops sharing.
         while running_flag.load(Ordering::SeqCst) {
@@ -266,24 +272,29 @@ impl HostView {
                     continue;
                 }
             };
-            status_label.set_label("Client connected! Streaming...");
+            set_status("Client connected! Streaming...");
             info!("Client connected successfully");
 
             let pw_props = portal.as_ref().map(|p| p.pipewiresrc_props());
+            let mut bitrate = BitrateController::new(config.video_bitrate_kbps);
+            let mut stats_tick = tokio::time::interval(tokio::time::Duration::from_millis(250));
+            let session_start = std::time::Instant::now();
+            let mut ping_sent: Option<u64> = None;
+            let mut last_rtt: Option<f64> = None;
             let pipeline = match HostPipeline::new(
                 vx, vy, vw, vh,
                 config.framerate,
-                config.video_bitrate_kbps,
+                bitrate.current(),
                 pw_props.as_deref(),
             ) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!("Pipeline creation failed: {:#}", e);
-                    status_label.set_label(&format!("Error: {:#}", e));
+                    set_status(&format!("Error: {:#}", e));
                     continue;
                 }
             };
-            status_label.set_label(&format!("Streaming ({:?})", pipeline.encoder()));
+            set_status(&format!("Streaming ({:?})", pipeline.encoder()));
             pipeline.create_input_data_channel()?;
             pipeline.start()?;
 
@@ -325,6 +336,13 @@ impl HostView {
                                 }
                             }
                             Ok(screenextend_common::protocol::SignalingMessage::SessionControl(
+                                screenextend_common::protocol::SessionControlPayload::Pong { timestamp_ms }
+                            )) => {
+                                let now = session_start.elapsed().as_millis() as u64;
+                                last_rtt = Some(now.saturating_sub(timestamp_ms).max(1) as f64);
+                                ping_sent = None;
+                            }
+                            Ok(screenextend_common::protocol::SignalingMessage::SessionControl(
                                 screenextend_common::protocol::SessionControlPayload::Disconnect
                             )) => {
                                 info!("Client requested disconnect");
@@ -337,12 +355,41 @@ impl HostView {
                             }
                         }
                     }
-                    _ = tokio::time::sleep(tokio::time::Duration::from_millis(200)) => {}
+                    _ = stats_tick.tick() => {
+                        // RTT over the signaling socket: it shares the path with
+                        // the video, so it rises as soon as queues build up.
+                        let now = session_start.elapsed().as_millis() as u64;
+                        let rtt_ms = match ping_sent {
+                            // Still unanswered: at least this late.
+                            Some(sent) => Some((now - sent) as f64).filter(|r| *r > 150.0),
+                            None => last_rtt.take(),
+                        };
+                        if let Some(rtt_ms) = rtt_ms {
+                            let loss = pipeline.packet_loss().await.unwrap_or(0.0);
+                            let change = bitrate.update(NetworkStats { rtt_ms, loss });
+                            info!("Network rtt={:.0}ms loss={:.1}% bitrate={}kbps",
+                                rtt_ms, loss * 100.0, bitrate.current());
+                            if let Some(kbps) = change {
+                                if let Err(e) = pipeline.set_bitrate(kbps) {
+                                    warn!("{:#}", e);
+                                }
+                            }
+                        }
+                        if ping_sent.is_none() {
+                            ping_sent = Some(now);
+                            let ping = screenextend_common::protocol::SignalingMessage::SessionControl(
+                                screenextend_common::protocol::SessionControlPayload::Ping { timestamp_ms: now });
+                            if let Err(e) = channel.send(&ping).await {
+                                warn!("Failed to send ping: {}", e);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 
             let _ = pipeline.stop();
-            status_label.set_label("Broadcasting & Listening...");
+            set_status("Broadcasting & Listening...");
         }
 
         if let Some(p) = portal.take() {
@@ -354,8 +401,8 @@ impl HostView {
         let _ = discovery.shutdown();
         drop(injector);
 
-        status_label.set_label("Stopped");
-        pin_label.set_label("----");
+        set_status("Stopped");
+        set_pin("----");
         Ok(())
     }
 }

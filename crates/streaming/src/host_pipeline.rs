@@ -10,6 +10,10 @@ use anyhow::{Context, Result};
 use gstreamer::prelude::*;
 use tracing::{debug, error, info};
 
+/// Seconds between periodic keyframes. They are large and cause bursts; after
+/// packet loss the client requests one explicitly (RTCP PLI).
+const KEYFRAME_SECS: u32 = 10;
+
 /// Supported H.264 video encoders with automatic hardware acceleration detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H264Encoder {
@@ -112,22 +116,22 @@ impl H264Encoder {
                 format!(
                     "nvh264enc bitrate={bitrate} preset=default rc-mode=cbr bframes=0 gop-size={key_int}",
                     bitrate = bitrate_kbps,
-                    key_int = framerate
+                    key_int = framerate * KEYFRAME_SECS
                 )
             }
             H264Encoder::Vaapi => {
                 format!(
                     "vaapih264enc bitrate={bitrate} rate-control=cbr keyframe-period={key_int}",
                     bitrate = bitrate_kbps,
-                    key_int = framerate
+                    key_int = framerate * KEYFRAME_SECS
                 )
             }
             H264Encoder::SoftwareX264 => {
                 format!(
                     "x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate} \
-                     key-int-max={key_int} bframes=0 byte-stream=true",
+                     key-int-max={key_int} bframes=0 byte-stream=true vbv-buf-capacity=200",
                     bitrate = bitrate_kbps,
-                    key_int = framerate
+                    key_int = framerate * KEYFRAME_SECS
                 )
             }
         }
@@ -136,13 +140,93 @@ impl H264Encoder {
 
 #[cfg(test)]
 mod tests {
-    use super::H264Encoder;
+    use super::{BitrateController, H264Encoder, NetworkStats};
+
+    #[test]
+    fn bitrate_backs_off_on_congestion_and_recovers() {
+        let mut c = BitrateController::new(15_000);
+        let good = NetworkStats { rtt_ms: 5.0, loss: 0.0 };
+        assert!(c.update(good).unwrap() > 4_000);
+        let before = c.current();
+        assert!(c.update(NetworkStats { rtt_ms: 300.0, loss: 0.0 }).unwrap() < before);
+        let lossy = NetworkStats { rtt_ms: 5.0, loss: 0.5 };
+        c.update(lossy);
+        let once = c.current();
+        c.update(lossy); // same report seen again
+        assert_eq!(c.current(), once);
+        for _ in 0..50 { c.update(NetworkStats { rtt_ms: 300.0, loss: 0.5 }); }
+        assert_eq!(c.current(), 800);
+        for _ in 0..200 { c.update(good); }
+        assert_eq!(c.current(), 15_000);
+    }
 
     #[test]
     fn nvenc_uses_driver_compatible_default_preset() {
         let pipeline = H264Encoder::Nvenc.to_pipeline_str(15_000, 60);
         assert!(pipeline.contains("preset=default"));
         assert!(!pipeline.contains("low-latency-hq"));
+    }
+}
+
+/// One measurement of the path to the client.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NetworkStats {
+    pub rtt_ms: f64,
+    /// 0..=1
+    pub loss: f64,
+}
+
+/// Worst `fraction-lost` over all remote-inbound streams in a stats reply.
+fn loss_from_stats(reply: &gstreamer::StructureRef) -> Option<f64> {
+    reply
+        .iter()
+        .filter_map(|(_, v)| v.get::<gstreamer::Structure>().ok())
+        .filter_map(|s| s.get::<f64>("fraction-lost").ok())
+        .reduce(f64::max)
+}
+
+/// Bitrate controller: back off quickly on congestion, probe up slowly.
+#[derive(Debug)]
+pub struct BitrateController {
+    current: u32,
+    max: u32,
+    base_rtt: f64,
+    last_loss: f64,
+}
+
+impl BitrateController {
+    const MIN_KBPS: u32 = 800;
+    const START_KBPS: u32 = 4_000;
+
+    pub fn new(max: u32) -> Self {
+        Self { current: Self::START_KBPS.min(max), max, base_rtt: f64::MAX, last_loss: 0.0 }
+    }
+
+    pub fn current(&self) -> u32 {
+        self.current
+    }
+
+    /// Feed one measurement; returns the new bitrate if it should change.
+    pub fn update(&mut self, s: NetworkStats) -> Option<u32> {
+        if s.rtt_ms > 0.0 {
+            self.base_rtt = self.base_rtt.min(s.rtt_ms);
+        }
+        let queueing = if self.base_rtt == f64::MAX { 0.0 } else { s.rtt_ms - self.base_rtt };
+        // RTCP reports arrive every few seconds: act on each one only once.
+        let new_loss = s.loss != self.last_loss;
+        self.last_loss = s.loss;
+        let next = if (new_loss && s.loss > 0.05) || queueing > 100.0 {
+            self.current * 7 / 10
+        } else if s.loss < 0.02 && queueing < 40.0 {
+            self.current + self.current / 20
+        } else {
+            self.current
+        }
+        .clamp(Self::MIN_KBPS.min(self.max), self.max);
+        (next != self.current).then(|| {
+            self.current = next;
+            next
+        })
     }
 }
 
@@ -174,12 +258,16 @@ impl HostPipeline {
         let encoder_str = encoder.to_pipeline_str(bitrate_kbps, framerate);
 
         let video_src = if let Some(props) = pipewire_props {
+            // The size caps matter: Mutter sizes the virtual monitor from the
+            // negotiated format, so an unconstrained source yields a tiny monitor.
+            //
+            // `videorate` must only drop: when producing a constant rate it holds
+            // each frame until the next one, and the compositor sends frames only
+            // on damage, which would delay them up to a keepalive.
             format!(
-                // The size caps matter: Mutter sizes the virtual monitor from the
-                // negotiated format, so an unconstrained source yields a tiny monitor.
-                "pipewiresrc {props} do-timestamp=true keepalive-time=1000 \
+                "pipewiresrc {props} do-timestamp=true keepalive-time=100 \
                  ! video/x-raw,width={width},height={height} \
-                 ! videorate ! video/x-raw,framerate={framerate}/1"
+                 ! videorate drop-only=true max-rate={framerate}"
             )
         } else {
             format!(
@@ -192,13 +280,15 @@ impl HostPipeline {
         // Build the pipeline description
         let pipeline_desc = format!(
             "{video_src} \
+             ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 \
              ! videoconvert \
              ! {encoder_str} \
              ! rtph264pay config-interval=-1 pt=96 aggregate-mode=zero-latency \
              ! application/x-rtp,media=video,encoding-name=H264,payload=96 \
              ! webrtcbin name=sendrecv bundle-policy=max-bundle \
              \
-             pulsesrc \
+             pulsesrc device=@DEFAULT_MONITOR@ \
+             ! queue leaky=downstream max-size-time=60000000 max-size-bytes=0 max-size-buffers=0 \
              ! audioconvert \
              ! opusenc bitrate=128000 frame-size=10 \
              ! rtpopuspay pt=97 \
@@ -220,8 +310,19 @@ impl HostPipeline {
             .by_name("sendrecv")
             .context("webrtcbin element 'sendrecv' not found in pipeline")?;
 
+        crate::trace_flow(&pipeline, &["pipewiresrc", "videorate", "x264enc", "nvh264enc", "rtph264pay"]);
+
         // Disable STUN/TURN (not needed for LAN)
         webrtcbin.set_property_from_str("stun-server", "");
+
+        // Retransmit lost packets (Wi-Fi) instead of showing corruption.
+        for i in 0..2i32 {
+            if let Some(t) = webrtcbin
+                .emit_by_name::<Option<gstreamer::glib::Object>>("get-transceiver", &[&i])
+            {
+                t.set_property("do-nack", true);
+            }
+        }
 
         // Setup bus error handling
         let bus = pipeline.bus().context("No bus on pipeline")?;
@@ -294,6 +395,18 @@ impl HostPipeline {
             }
         }
         anyhow::bail!("No active video encoder found in pipeline to update bitrate")
+    }
+
+    /// Fraction of packets (0..=1) the receiver reported lost, if known yet.
+    pub async fn packet_loss(&self) -> Option<f64> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let promise = gstreamer::Promise::with_change_func(move |reply| {
+            let stats = reply.ok().flatten().and_then(loss_from_stats);
+            let _ = tx.send(stats);
+        });
+        self.webrtcbin
+            .emit_by_name::<()>("get-stats", &[&None::<gstreamer::Pad>, &promise]);
+        rx.await.ok().flatten()
     }
 
     /// Get a reference to the webrtcbin element (for signaling).

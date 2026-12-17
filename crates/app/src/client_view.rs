@@ -3,6 +3,7 @@
 //! Discovers host machines via mDNS, accepts PIN authentication,
 //! renders incoming video frames, and forwards user input.
 
+use crate::session::{run_client_session, Frame};
 use crate::widgets::VideoWidget;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -356,106 +357,38 @@ impl ClientView {
                     }
                 };
 
-                // Perform handshake
-                match HandshakeClient::connect(addr, &pin).await {
-                    Ok(mut channel) => {
-                        info!("Handshake complete. Initializing client streaming pipeline...");
-                        status.set_label("Handshake OK! Setting up WebRTC...");
+                // Forward frames to VideoWidget via async channel (drops frames if UI is busy)
+                let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Frame>(2);
+                let vw_for_frames = Rc::clone(&vw_inner);
+                glib::MainContext::default().spawn_local(async move {
+                    while let Some((w, h, data)) = frame_rx.recv().await {
+                        vw_for_frames.render_frame(w, h, data);
+                    }
+                });
 
-                        let pipeline = match ClientPipeline::new() {
-                            Ok(p) => p,
-                            Err(e) => {
-                                status.set_label(&format!("Pipeline error: {}", e));
-                                return;
-                            }
-                        };
+                let status_cb = status.clone();
+                let stack_cb = stack_inner.clone();
+                let result = run_client_session(
+                    addr,
+                    &pin,
+                    input_rx_inner,
+                    Arc::clone(&is_conn_inner),
+                    frame_tx,
+                    move |t| status_cb.set_label(t),
+                    move || stack_cb.set_visible_child_name("stream"),
+                )
+                .await;
 
-                        // Forward frames to VideoWidget via async channel (drops frames if UI is busy)
-                        let (frame_tx, mut frame_rx) =
-                            tokio::sync::mpsc::channel::<(i32, i32, Vec<u8>)>(2);
-                        let vw_for_frames = Rc::clone(&vw_inner);
-                        glib::MainContext::default().spawn_local(async move {
-                            while let Some((w, h, data)) = frame_rx.recv().await {
-                                vw_for_frames.render_frame(w, h, data);
-                            }
-                        });
-
-                        pipeline.set_frame_callback(move |sample| {
-                            if let Some(caps) = sample.caps() {
-                                if let Some(s) = caps.structure(0) {
-                                    let width = s.get::<i32>("width").unwrap_or(0);
-                                    let height = s.get::<i32>("height").unwrap_or(0);
-                                    if width > 0 && height > 0 {
-                                        if let Some(buf) = sample.buffer() {
-                                            if let Ok(map) = buf.map_readable() {
-                                                let _ = frame_tx.try_send((width, height, map.as_slice().to_vec()));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        });
-
-                        if let Err(e) = pipeline.start() {
-                            status.set_label(&format!("Failed to start pipeline: {}", e));
-                            return;
-                        }
-
-                        // WebRTC signaling
-                        let mut ice_rx = match negotiate_as_client(&mut channel, pipeline.webrtcbin()).await {
-                            Ok(rx) => rx,
-                            Err(e) => {
-                                status.set_label(&format!("WebRTC negotiation error: {}", e));
-                                let _ = pipeline.stop();
-                                return;
-                            }
-                        };
-
-                        is_conn_inner.store(true, Ordering::SeqCst);
-                        stack_inner.set_visible_child_name("stream");
-                        info!("Connected to host. Streaming started.");
-
-                        // Forward captured input to host
-                        let mut rx_guard = input_rx_inner.lock().await;
-                        while is_conn_inner.load(Ordering::SeqCst) {
-                            tokio::select! {
-                                Some(local) = ice_rx.recv() => {
-                                    let _ = channel.send(&screenextend_common::protocol::SignalingMessage::IceCandidate(local)).await;
-                                }
-                                Some(input_ev) = rx_guard.recv() => {
-                                    let _ = channel.send(&screenextend_common::protocol::SignalingMessage::Input(input_ev)).await;
-                                }
-                                msg = channel.recv() => {
-                                    match msg {
-                                        Ok(screenextend_common::protocol::SignalingMessage::SessionControl(
-                                            screenextend_common::protocol::SessionControlPayload::Disconnect
-                                        )) => {
-                                            info!("Host disconnected");
-                                            break;
-                                        }
-                                        Ok(screenextend_common::protocol::SignalingMessage::IceCandidate(ice)) => {
-                                            let _ = screenextend_streaming::signaling::apply_ice_candidate(
-                                                pipeline.webrtcbin(), &ice);
-                                        }
-                                        Ok(_) => {}
-                                        Err(e) => {
-                                            tracing::warn!("Signaling channel closed: {}", e);
-                                            break;
-                                        }
-                                    }
-                                }
-                                _ = tokio::time::sleep(tokio::time::Duration::from_millis(5)) => {}
-                            }
-                        }
-
-                        let _ = pipeline.stop();
-                        is_conn_inner.store(false, Ordering::SeqCst);
+                is_conn_inner.store(false, Ordering::SeqCst);
+                match result {
+                    Ok(()) => {
                         stack_inner.set_visible_child_name("setup");
                         status.set_label("Disconnected");
                     }
                     Err(e) => {
-                        error!("Connection failed: {}", e);
-                        status.set_label(&format!("Auth failed: {}", e));
+                        error!("Connection failed: {:#}", e);
+                        stack_inner.set_visible_child_name("setup");
+                        status.set_label(&format!("Error: {:#}", e));
                     }
                 }
             });
